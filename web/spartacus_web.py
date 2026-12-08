@@ -6,7 +6,7 @@ Un piccolo servizio su 127.0.0.1 che la pagina della chat chiama quando il model
   GET /cerca?q=TESTO[&n=5]   ricerca: Brave Search se c'è la chiave SPARTACUS_BRAVE_KEY, un SearXNG se c'è
                              SPARTACUS_SEARXNG=URL, altrimenti Wikipedia (italiano e inglese) e le risposte
                              immediate di DuckDuckGo (la sua API pubblica, non le pagine di ricerca)
-  GET /leggi?url=URL[&max=5000]   testo di una pagina, senza script né stili, tagliato a max caratteri
+  GET /leggi?url=URL[&max=5000][&inizio=0]   testo di una pagina, senza script né stili: max caratteri da inizio
   GET /stato                  {"ok": true}
 
 Solo libreria standard di Python. Ascolta soltanto su 127.0.0.1 e risponde solo alle pagine delle origini date con
@@ -128,7 +128,7 @@ class Testo(HTMLParser):
         return self.titolo.strip(), t.strip()
 
 
-def leggi(url, massimo):
+def leggi(url, massimo, inizio=0):
     finale, tipo, corpo = scarica(url)
     if "html" in tipo or corpo.lstrip()[:1] == "<":
         p = Testo()
@@ -136,8 +136,10 @@ def leggi(url, massimo):
         titolo, testo = p.risultato()
     else:
         titolo, testo = "", corpo.strip()
-    tagliato = len(testo) > massimo
-    return {"url": finale, "titolo": titolo, "testo": testo[:massimo], "tagliato": tagliato, "caratteri": len(testo)}
+    inizio = max(0, min(inizio, len(testo)))
+    pezzo = testo[inizio:inizio + massimo]
+    return {"url": finale, "titolo": titolo, "testo": pezzo, "inizio": inizio,
+            "tagliato": inizio + len(pezzo) < len(testo), "caratteri": len(testo)}
 
 
 def pulisci(s):
@@ -227,7 +229,8 @@ class Gestore(BaseHTTPRequestHandler):
             if u.path == "/cerca" and a.get("q", "").strip():
                 return self._rispondi(200, cerca(a["q"].strip()[:300], max(1, min(10, int(a.get("n", 5))))))
             if u.path == "/leggi" and a.get("url"):
-                return self._rispondi(200, leggi(a["url"], max(500, min(20000, int(a.get("max", 5000))))))
+                return self._rispondi(200, leggi(a["url"], max(500, min(20000, int(a.get("max", 5000)))),
+                                                 max(0, int(a.get("inizio", 0)))))
             return self._rispondi(400, {"errore": "uso: /cerca?q=... oppure /leggi?url=..."})
         except Rifiuto as e:
             return self._rispondi(200, {"errore": str(e)})
