@@ -166,7 +166,8 @@ Write `policy(counts, per_prompt)`, which returns that profile:
 The score is the decoding speed in tokens per second on DIFFERENT prompts (other topics), so a profile that only
 memorizes the training prompts does not help: think of generalization (how many prompts use an expert, smoothing,
 layer balance, the draft block).
-Rules: plain Python, no imports (`math` is available), only basic builtins, no names starting with "_".
+Rules: plain Python, no imports (`math` is available), only basic builtins, no names starting with "_" except the
+bare throwaway name `_`.
 Answer with one ```python code block that defines only `policy`, and nothing else.
 
 Current policy (speed {best_speed:.2f} tok/s):

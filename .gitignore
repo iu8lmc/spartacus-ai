@@ -4,3 +4,5 @@ __pycache__/
 *.safetensors
 *.log
 dump/
+code/copie/
+web/copie/
