@@ -1,0 +1,10 @@
+[package]
+name = "spartacus-code"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Spartacus Code: un modello migliora un file dalla riga di comando, con diff e conferma prima di scrivere."
+
+[dependencies]
+serde_json = "1"
+similar = "2"
