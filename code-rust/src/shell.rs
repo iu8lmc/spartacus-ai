@@ -187,6 +187,7 @@ pub fn run(o: Opzioni) {
             continue;
         }
         storia.push(json!({"role": "user", "content": riga}));
+        compatta(&motore, &o, &mut storia);
         for passo in 0..MAX_PASSI {
             // il testo viene stampato man mano che arriva
             let mut mostra = |t: &str| {
@@ -503,6 +504,77 @@ fn converti(msgs: &[Value]) -> Vec<Value> {
         }
     }
     out
+}
+
+/// Quando la conversazione supera l'80% del budget, i messaggi più vecchi vengono riassunti dal modello stesso.
+/// Il riassunto entra nel primo messaggio dei recenti, che restano intatti (circa metà budget).
+fn compatta(motore: &str, o: &Opzioni, storia: &mut Vec<Value>) {
+    let budget = if motore == "claude" {
+        BUDGET_CLAUDE
+    } else {
+        BUDGET_LOCALE
+    };
+    let usati: usize = storia[1..].iter().map(|m| m.to_string().len()).sum();
+    if usati * 10 <= budget * 8 {
+        return;
+    }
+    let mut coda = 0usize;
+    let mut taglio = storia.len();
+    for i in (1..storia.len()).rev() {
+        coda += storia[i].to_string().len();
+        if coda > budget / 2 {
+            break;
+        }
+        taglio = i;
+    }
+    while taglio < storia.len() && storia[taglio]["role"] != "user" {
+        taglio += 1;
+    }
+    if taglio <= 1 || taglio >= storia.len() {
+        return;
+    }
+    let mut trascritto = String::new();
+    for m in &storia[1..taglio] {
+        let ruolo = m["role"].as_str().unwrap_or("");
+        let testo = m["content"].as_str().unwrap_or("");
+        let mut riga = if ruolo == "tool" {
+            tronca(testo, 300)
+        } else {
+            tronca(testo, 1_500)
+        };
+        let strumenti: Vec<&str> = m["tool_calls"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c["function"]["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !strumenti.is_empty() {
+            riga.push_str(&format!(" [strumenti usati: {}]", strumenti.join(", ")));
+        }
+        trascritto.push_str(&format!("{ruolo}: {riga}\n"));
+    }
+    let trascritto = tronca(&trascritto, 20_000);
+    println!("(conversazione lunga: riassumo i messaggi precedenti...)");
+    let richiesta = vec![
+        json!({"role": "system", "content": "Riassumi in italiano, in al massimo 400 parole, la conversazione che segue: richieste dell'utente, decisioni prese, file letti o modificati con il loro percorso, esiti dei test, cose ancora da fare. Non usare strumenti. Rispondi solo con il riassunto."}),
+        json!({"role": "user", "content": trascritto}),
+    ];
+    let mut zitto = |_: &str| {};
+    let riassunto = match chiedi(motore, o, &richiesta, &mut zitto) {
+        Ok(t) if !t.testo.trim().is_empty() => t.testo.trim().to_string(),
+        _ => {
+            println!("(riassunto non riuscito: tengo solo i messaggi recenti)");
+            storia.drain(1..taglio);
+            return;
+        }
+    };
+    let originale = storia[taglio]["content"].as_str().unwrap_or("").to_string();
+    storia[taglio]["content"] = json!(format!(
+        "[Riassunto della conversazione precedente, generato automaticamente]\n{riassunto}\n\n[Messaggio successivo]\n{originale}"
+    ));
+    storia.drain(1..taglio);
 }
 
 /// La parte di storia che entra nel budget di caratteri. Il primo messaggio è sempre il system, e la finestra

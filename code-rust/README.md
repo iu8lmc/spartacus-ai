@@ -33,7 +33,7 @@ Dopo ogni modifica riuscita, se c'è un comando di test, il programma lo lancia 
 
 - Le letture e le ricerche non chiedono conferma. Le scritture e i comandi la chiedono sempre, salvo `--si`.
 - Con il motore claude il contenuto dei file letti esce dal PC: lo script lo segnala e chiede conferma prima di passarci.
-- Con il motore locale la storia viene accorciata per restare nei 16K di contesto: su conversazioni lunghe usa `/reset`.
+- Quando la conversazione supera l'80% del budget (24.000 caratteri con il motore locale, 300.000 con Claude), i messaggi più vecchi vengono riassunti dal modello stesso e sostituiti da un unico riassunto; i messaggi recenti restano intatti. Il riassunto lo scrive il modello, quindi può perdere dettagli: per un lavoro lungo e preciso, ricontrolla o usa `/reset` e riparti con `SPARTACUS.md`.
 - Il limite di strumenti per richiesta è 12 passi.
 
 ## Uso dei comandi singoli
