@@ -56,6 +56,11 @@ fn errore(msg: String) -> Esito {
 fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
+            "ricorda",
+            "Salva un fatto utile da ricordare nelle sessioni future: preferenze dell'utente, decisioni prese, percorsi importanti del progetto. Serve la conferma dell'utente.",
+            json!({"type": "object", "properties": {"testo": {"type": "string", "description": "il fatto, in una frase"}}, "required": ["testo"]}),
+        ),
+        (
             "edit_file",
             "Modifica un file sostituendo un pezzo esatto di testo con un altro. old_text deve comparire una sola volta nel file, con spazi e a capo identici. Preferisci questo a write_file per cambiare una parte di un file.",
             json!({"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string", "description": "testo esatto da sostituire"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}),
@@ -97,18 +102,18 @@ pub fn run(o: Opzioni) {
             println!("Uso il motore locale.");
         }
     }
-    let mut sistema = SISTEMA.to_string();
-    if let Ok(memo) = fs::read_to_string("SPARTACUS.md") {
+    let mut storia = vec![json!({"role": "system", "content": costruisci_sistema()})];
+    let sessione = file_sessione();
+    if let Some(prec) = carica_sessione(&sessione) {
         println!(
-            "(istruzioni di progetto da SPARTACUS.md: {} byte)",
-            memo.len()
+            "(ripresa la conversazione precedente di questa cartella: {} messaggi. /reset per ricominciare)",
+            prec.len()
         );
-        sistema.push_str("\n\nIstruzioni del progetto (SPARTACUS.md):\n");
-        sistema.push_str(&tronca(&memo, 20_000));
+        storia.extend(prec);
     }
-    let mut storia = vec![json!({"role": "system", "content": sistema})];
     banner(&motore, o.si);
     loop {
+        salva_sessione(&sessione, &storia);
         print!("\n{motore} > ");
         io::stdout().flush().ok();
         let mut riga = String::new();
@@ -131,6 +136,7 @@ pub fn run(o: Opzioni) {
             }
             "/reset" => {
                 storia.truncate(1);
+                salva_sessione(&sessione, &storia);
                 println!("Conversazione azzerata.");
                 continue;
             }
@@ -182,6 +188,8 @@ pub fn run(o: Opzioni) {
                 storia.push(json!({"role": "tool", "tool_call_id": c.id.clone(),
                                    "content": tronca(&esito.testo, MAX_RISULTATO)}));
             }
+            // la memoria può essere cambiata da un ricorda: le istruzioni si ricostruiscono ad ogni passo
+            storia[0] = json!({"role": "system", "content": costruisci_sistema()});
             if passo + 1 == MAX_PASSI {
                 println!("(limite di {MAX_PASSI} passi raggiunto: chiedi di continuare)");
             }
@@ -501,6 +509,7 @@ fn esegui(c: &Chiamata, si: bool) -> Esito {
         "read_file" => leggi_file(&arg("path")),
         "search" => cerca(&arg("text"), &arg("path")),
         "write_file" => scrivi(&arg("path"), &arg("content"), si),
+        "ricorda" => ricorda(&arg("testo"), si),
         "edit_file" => modifica(&arg("path"), &arg("old_text"), &arg("new_text"), si),
         "run_command" => comando(&arg("command"), si),
         altro => errore(format!("strumento sconosciuto: {altro}")),
@@ -722,6 +731,102 @@ fn modifica(p: &str, vecchio_testo: &str, nuovo_testo: &str, si: bool) -> Esito 
             testo: "Modifica applicata.".into(),
         },
         Err(e) => errore(format!("scrittura di {p} fallita: {e}")),
+    }
+}
+
+/// Le istruzioni complete: quelle fisse, SPARTACUS.md del progetto e la memoria personale.
+fn costruisci_sistema() -> String {
+    let mut s = SISTEMA.to_string();
+    if let Ok(memo) = fs::read_to_string("SPARTACUS.md") {
+        s.push_str("\n\nIstruzioni del progetto (SPARTACUS.md):\n");
+        s.push_str(&tronca(&memo, 20_000));
+    }
+    if let Ok(mem) = fs::read_to_string(cartella_dati().join("memoria.md")) {
+        if !mem.trim().is_empty() {
+            s.push_str("\n\nMemoria dell'utente (fatti ricordati in sessioni precedenti):\n");
+            s.push_str(&tronca(&mem, 10_000));
+        }
+    }
+    s
+}
+
+/// I dati dell'utente: sessioni e memoria. Stessa cartella dei backup, ma un livello sopra.
+fn cartella_dati() -> std::path::PathBuf {
+    cartella_copie()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Un file di conversazione per cartella di lavoro: il percorso della cartella è il nome.
+fn file_sessione() -> std::path::PathBuf {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let nome: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let coda: String = nome
+        .chars()
+        .rev()
+        .take(150)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    cartella_dati()
+        .join("sessioni")
+        .join(format!("{coda}.json"))
+}
+
+fn carica_sessione(p: &Path) -> Option<Vec<Value>> {
+    let d = fs::read_to_string(p).ok()?;
+    let v: Vec<Value> = serde_json::from_str(&d).ok()?;
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Salva la conversazione senza il messaggio di sistema, che si ricostruisce ad ogni avvio.
+fn salva_sessione(p: &Path, storia: &[Value]) {
+    if storia.len() <= 1 {
+        let _ = fs::remove_file(p);
+        return;
+    }
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(p, Value::Array(storia[1..].to_vec()).to_string());
+}
+
+/// Aggiunge un fatto alla memoria personale. Chiede conferma, come ogni scrittura.
+fn ricorda(testo: &str, si: bool) -> Esito {
+    let testo = testo.trim();
+    if testo.is_empty() {
+        return errore("ricorda: testo vuoto".into());
+    }
+    println!("\n--- da ricordare: {testo}");
+    if !si && !conferma("Salvare nella memoria personale?") {
+        return Esito {
+            riga: "memoria non salvata".into(),
+            testo: "L'utente ha rifiutato di salvare il fatto.".into(),
+        };
+    }
+    let p = cartella_dati().join("memoria.md");
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut contenuto = fs::read_to_string(&p).unwrap_or_default();
+    contenuto.push_str(&format!("- {testo}\n"));
+    match fs::write(&p, contenuto) {
+        Ok(()) => Esito {
+            riga: "ricordato".into(),
+            testo: "Fatto salvato in memoria.".into(),
+        },
+        Err(e) => errore(format!("memoria non salvata: {e}")),
     }
 }
 
