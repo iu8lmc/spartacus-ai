@@ -284,6 +284,29 @@ passa al lungo, con la risposta giusta dopo 31,5 s (circa 10 s di cambio di moto
 successiva torna al veloce, primo pezzo dopo 10,2 s. Risposte da 200 token sul veloce, stessa domanda tre volte: 78,2 /
 76,2 / 72,4 token/s, cioè meno dei giri misurati con `strata-poly` da solo (83,9–88,6): la differenza non è spiegata.
 
+## Domande italiane nel formato della chat (8 dicembre 2026)
+
+Le misure precedenti usano 4 domande inglesi senza il formato della chat. Sulle domande che l'utente fa davvero
+(italiano, template del Qwen4 con il ragionamento spento, 200 token) la stessa configurazione veloce va più piano:
+la bozza viene accettata meno spesso (88–105 token su 175–231 proposti). Chat accesa, porta 8090, tre giri di 4
+domande: 80,6 / 79,0 / 78,4, media 79,3 token/s; il registro del motore dà gli stessi valori domanda per domanda.
+
+Varianti misurate attraverso lo stesso server senza spegnere la chat (ogni richiesta nomina una configurazione di
+prova e il server la carica; profilo copiato da capo prima di ogni blocco; una domanda di riscaldamento; tre giri a
+turno):
+
+| Variante | giri (token/s) | media |
+|---|---|---|
+| come la chat (`--window 6`, profilo della chat) | 82,8 / 82,3 / 80,2 | 81,8 |
+| profilo costruito su 8 domande italiane, `--window 6` | 84,5 / 78,2 / 84,5 | 82,4 |
+| profilo italiano, `--window 8` | 81,5 / 83,6 / 81,7 | 82,3 |
+| profilo italiano, `--window 4` | 84,1 / 83,8 / 84,8 | **84,2** |
+
+Con il profilo italiano e `--window 4` tutte le 12 risposte stanno sopra 80 (da 80,3 a 87,0). La qualità di questa
+variante **non è ancora misurata**: la finestra conta anche per `--tail-skip`, che toglie un esperto quando tutti i
+token della finestra lo mettono dal quarto posto in giù, e con una finestra più corta questo succede più spesso.
+La chat resta quindi con `--window 6` finché la KL non è misurata.
+
 ## Auto-miglioramento: il modello riscrive la politica degli esperti (`tools/spartacus_evolve.py`, 8 dicembre 2026)
 
 Il modello della chat (Qwen4 Q3_K_XL sul motore veloce) riceve la politica attuale, i risultati dei tentativi
