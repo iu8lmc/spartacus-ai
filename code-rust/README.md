@@ -31,6 +31,10 @@ Comandi della sessione: `/motore locale|claude`, `/reset` (azzera la conversazio
 
 Dopo ogni modifica riuscita, se c'è un comando di test, il programma lo lancia (chiede conferma, salvo `--si`) e rimanda l'esito al modello, che può correggere. `read_file` legge a pagine di circa 4.500 caratteri con i numeri di riga; per i file lunghi il modello chiama di nuovo con `da`.
 
+`search` accetta un'espressione regolare (`regex`) e un filtro per estensione (`estensioni`, es. "rs,toml"), e rispetta le regole semplici del `.gitignore` della cartella di lavoro (nomi, cartelle e asterischi; le negazioni `!` e i percorsi a più livelli non sono gestiti).
+
+Permessi. Ogni scrittura e ogni comando chiedono `[s/N/a]`: `s` approva questa volta, `a` approva sempre. Per i comandi, `a` salva una regola per il prefisso (le prime due parole per git, cargo, npm, pip, dotnet, go; altrimenti la prima), solo per questa cartella di lavoro. Un comando che concatena altri comandi (`;`, `&`, `|`, `>`, `$(...)`) non può essere coperto da una regola e viene chiesto ogni volta. Per le scritture, `a` vale per tutta la sessione, solo dentro la cartella di lavoro. `/permessi` mostra le regole, `/permessi revoca` le cancella. Le regole sono in `%LOCALAPPDATA%\spartacus-code\permessi.json`.
+
 - Le letture e le ricerche non chiedono conferma. Le scritture e i comandi la chiedono sempre, salvo `--si`.
 - Con il motore claude il contenuto dei file letti esce dal PC: lo script lo segnala e chiede conferma prima di passarci.
 - Quando la conversazione supera l'80% del budget (24.000 caratteri con il motore locale, 300.000 con Claude), i messaggi più vecchi vengono riassunti dal modello stesso e sostituiti da un unico riassunto; i messaggi recenti restano intatti. Il riassunto lo scrive il modello, quindi può perdere dettagli: per un lavoro lungo e preciso, ricontrolla o usa `/reset` e riparti con `SPARTACUS.md`.

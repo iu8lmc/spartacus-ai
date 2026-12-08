@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PASSI: usize = 12;
@@ -77,8 +78,8 @@ fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "search",
-            "Cerca un testo in tutti i file di una cartella, senza distinguere maiuscole e minuscole. Salta target, .git e node_modules.",
-            json!({"type": "object", "properties": {"text": {"type": "string"}, "path": {"type": "string", "description": "cartella da cui partire, es. \".\""}}, "required": ["text", "path"]}),
+            "Cerca un testo (o un'espressione regolare) nei file di una cartella, senza distinguere maiuscole e minuscole. Rispetta il .gitignore della cartella di lavoro e salta .git, target e node_modules.",
+            json!({"type": "object", "properties": {"text": {"type": "string"}, "path": {"type": "string", "description": "cartella da cui partire, es. \".\""}, "regex": {"type": "boolean", "description": "true se text è un'espressione regolare"}, "estensioni": {"type": "string", "description": "estensioni da cercare, separate da virgola, es. \"rs,toml\"; vuoto = tutti i file"}}, "required": ["text", "path"]}),
         ),
         (
             "write_file",
@@ -140,6 +141,14 @@ pub fn run(o: Opzioni) {
                 storia.truncate(1);
                 salva_sessione(&sessione, &storia);
                 println!("Conversazione azzerata.");
+                continue;
+            }
+            "/permessi" => {
+                mostra_permessi(false);
+                continue;
+            }
+            "/permessi revoca" => {
+                mostra_permessi(true);
                 continue;
             }
             "/annulla" => {
@@ -237,7 +246,7 @@ fn banner(motore: &str, si: bool) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!("spartacus-code · motore {motore} · cartella {cartella}");
-    println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /annulla, /test, /aiuto, /esci.");
+    println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /annulla, /test, /permessi, /aiuto, /esci.");
     if si {
         println!("Attenzione: --si attivo, scritture e comandi partono senza conferma.");
     } else {
@@ -616,7 +625,12 @@ fn esegui(c: &Chiamata, si: bool) -> Esito {
             let num = |k: &str, d: usize| c.argomenti[k].as_u64().map(|n| n as usize).unwrap_or(d);
             leggi_file(&arg("path"), num("da", 1), num("righe", 0))
         }
-        "search" => cerca(&arg("text"), &arg("path")),
+        "search" => cerca(
+            &arg("text"),
+            &arg("path"),
+            c.argomenti["regex"].as_bool().unwrap_or(false),
+            &arg("estensioni"),
+        ),
         "write_file" => scrivi(&arg("path"), &arg("content"), si),
         "ricorda" => ricorda(&arg("testo"), si),
         "edit_file" => modifica(&arg("path"), &arg("old_text"), &arg("new_text"), si),
@@ -700,16 +714,57 @@ fn leggi_file(p: &str, da: usize, righe: usize) -> Esito {
     }
 }
 
-fn raccogli(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+/// Le regole del .gitignore della cartella di lavoro. Sono gestite le forme semplici: nomi, cartelle (con /)
+/// e un asterisco come jolly. Le negazioni (!) e i percorsi con più livelli non sono gestiti.
+fn leggi_gitignore() -> Vec<String> {
+    fs::read_to_string(".gitignore")
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .map(|l| l.trim_start_matches('/').trim_end_matches('/').to_string())
+        .filter(|l| !l.is_empty() && !l.contains('/'))
+        .collect()
+}
+
+/// Confronta un nome con una regola: uguaglianza, oppure asterisco come jolly (es. *.log).
+fn corrisponde(regola: &str, nome: &str) -> bool {
+    if !regola.contains('*') {
+        return regola == nome;
+    }
+    let parti: Vec<&str> = regola.split('*').collect();
+    let ultima = parti.len() - 1;
+    let mut resto = nome;
+    for (i, p) in parti.iter().enumerate() {
+        if i == 0 {
+            if !resto.starts_with(p) {
+                return false;
+            }
+            resto = &resto[p.len()..];
+        } else if i == ultima {
+            return resto.ends_with(p);
+        } else if let Some(k) = resto.find(p) {
+            resto = &resto[k + p.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn raccogli(dir: &Path, out: &mut Vec<std::path::PathBuf>, regole: &[String]) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         let nome = e.file_name().to_string_lossy().to_string();
+        if nome.starts_with('.') || matches!(nome.as_str(), "target" | "node_modules") {
+            continue;
+        }
+        if regole.iter().any(|r| corrisponde(r, &nome)) {
+            continue;
+        }
         if p.is_dir() {
-            if nome.starts_with('.') || matches!(nome.as_str(), "target" | "node_modules") {
-                continue;
-            }
-            raccogli(&p, out);
+            raccogli(&p, out, regole);
         } else {
             out.push(p);
         }
@@ -719,16 +774,42 @@ fn raccogli(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-fn cerca(testo: &str, dove: &str) -> Esito {
-    let cerca_di = testo.to_lowercase();
-    if cerca_di.is_empty() {
+fn cerca(testo: &str, dove: &str, come_regex: bool, estensioni: &str) -> Esito {
+    if testo.is_empty() {
         return errore("search: testo vuoto".into());
     }
+    let schema = if come_regex {
+        testo.to_string()
+    } else {
+        regex::escape(testo)
+    };
+    let re = match regex::Regex::new(&format!("(?i){schema}")) {
+        Ok(r) => r,
+        Err(e) => return errore(format!("search: espressione non valida: {e}")),
+    };
+    let estensioni: Vec<String> = estensioni
+        .split(',')
+        .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
     let dir = if dove.is_empty() { "." } else { dove };
+    let regole = leggi_gitignore();
     let mut file = Vec::new();
-    raccogli(Path::new(dir), &mut file);
+    raccogli(Path::new(dir), &mut file, &regole);
+    const MAX: usize = 200;
     let mut trovati = Vec::new();
-    'file: for f in &file {
+    let mut file_con_risultati = 0usize;
+    let mut troncato = false;
+    for f in &file {
+        if !estensioni.is_empty() {
+            let ext = f
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !estensioni.contains(&ext) {
+                continue;
+            }
+        }
         let Ok(md) = fs::metadata(f) else { continue };
         if md.len() > 1_000_000 {
             continue;
@@ -737,23 +818,41 @@ fn cerca(testo: &str, dove: &str) -> Esito {
         if d.contains(&0) {
             continue;
         }
+        let mut in_questo = false;
         for (i, r) in String::from_utf8_lossy(&d).lines().enumerate() {
-            if r.to_lowercase().contains(&cerca_di) {
-                trovati.push(format!("{}:{}: {}", f.display(), i + 1, r.trim()));
-                if trovati.len() >= 200 {
-                    break 'file;
+            if re.is_match(r) {
+                trovati.push(format!(
+                    "{}:{}: {}",
+                    f.display(),
+                    i + 1,
+                    tronca(r.trim(), 300)
+                ));
+                in_questo = true;
+                if trovati.len() >= MAX {
+                    troncato = true;
+                    break;
                 }
             }
         }
+        if in_questo {
+            file_con_risultati += 1;
+        }
+        if troncato {
+            break;
+        }
     }
     let n = trovati.len();
+    let mut testo_out = if trovati.is_empty() {
+        "nessun risultato".to_string()
+    } else {
+        trovati.join("\n")
+    };
+    if troncato {
+        testo_out.push_str(&format!("\n[risultati troncati a {MAX}]"));
+    }
     Esito {
-        riga: format!("ricerca \"{testo}\" in {dir}: {n} righe"),
-        testo: if trovati.is_empty() {
-            "nessun risultato".into()
-        } else {
-            trovati.join("\n")
-        },
+        riga: format!("ricerca \"{testo}\" in {dir}: {n} righe in {file_con_risultati} file"),
+        testo: testo_out,
     }
 }
 
@@ -791,7 +890,7 @@ fn scrivi(p: &str, nuovo: &str, si: bool) -> Esito {
         }
     );
     mostra_diff(vecchio.as_deref().unwrap_or(""), nuovo);
-    if !si && !conferma("Scrivere il file?") {
+    if !autorizza_scrittura(p, si, "Scrivere il file?") {
         return Esito {
             riga: format!("scrittura di {p} annullata"),
             testo: "L'utente ha rifiutato la scrittura.".into(),
@@ -840,7 +939,7 @@ fn modifica(p: &str, vecchio_testo: &str, nuovo_testo: &str, si: bool) -> Esito 
     let nuovo = testo.replacen(vecchio_testo, nuovo_testo, 1);
     println!("\n--- modifica di {p}");
     mostra_diff(&testo, &nuovo);
-    if !si && !conferma("Applicare la modifica?") {
+    if !autorizza_scrittura(p, si, "Applicare la modifica?") {
         return Esito {
             riga: format!("modifica di {p} annullata"),
             testo: "L'utente ha rifiutato la modifica.".into(),
@@ -922,7 +1021,7 @@ fn annulla() {
     };
     println!("\n--- annullamento di {percorso}");
     mostra_diff(&attuale, ripristino.as_deref().unwrap_or(""));
-    if !conferma("Annullare l'ultima modifica?") {
+    if !autorizza_scrittura(&percorso, false, "Annullare l'ultima modifica?") {
         println!("Annullamento non fatto.");
         return;
     }
@@ -1053,9 +1152,196 @@ fn ricorda(testo: &str, si: bool) -> Esito {
     }
 }
 
+/// Le scritture approvate «sempre» in questa sessione (solo dentro la cartella di lavoro).
+static SCRITTURE_SESSIONE: AtomicBool = AtomicBool::new(false);
+
+enum Scelta {
+    Si,
+    No,
+    Sempre,
+}
+
+/// Chiede una scelta: s = sì, a = sempre, altro = no (il default è no).
+fn chiedi_scelta(domanda: &str) -> Scelta {
+    print!("{domanda} [s/N/a = sempre] ");
+    io::stdout().flush().ok();
+    let mut r = String::new();
+    let _ = io::stdin().read_line(&mut r);
+    match r.trim().to_lowercase().as_str() {
+        "s" | "si" | "sì" | "y" | "yes" => Scelta::Si,
+        "a" | "sempre" | "always" => Scelta::Sempre,
+        _ => Scelta::No,
+    }
+}
+
+fn cwd_chiave() -> String {
+    std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+/// Vero se il percorso resta dentro la cartella di lavoro (niente ..).
+fn dentro_cwd(p: &str) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let abs = cwd.join(p);
+    if abs
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    abs.starts_with(&cwd)
+}
+
+fn leggi_permessi() -> Value {
+    fs::read_to_string(cartella_dati().join("permessi.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Le regole di comando salvate per questa cartella di lavoro.
+fn comandi_permessi() -> Vec<String> {
+    leggi_permessi()[cwd_chiave()]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn salva_comandi_permessi(lista: &[String]) {
+    let mut v = leggi_permessi();
+    v[cwd_chiave()] = json!(lista);
+    let p = cartella_dati().join("permessi.json");
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(p, v.to_string());
+}
+
+/// Il prefisso che una regola «sempre» copre: le due parole per git, cargo e simili, altrimenti la prima.
+fn prefisso_comando(cmd: &str) -> String {
+    let parole: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(prima) = parole.first() else {
+        return String::new();
+    };
+    let con_sottocomando = matches!(
+        prima.to_lowercase().as_str(),
+        "git" | "cargo" | "npm" | "pip" | "dotnet" | "go"
+    );
+    if con_sottocomando && parole.len() >= 2 {
+        format!("{} {}", parole[0], parole[1])
+    } else {
+        prima.to_string()
+    }
+}
+
+/// Un comando che concatena altri comandi (; & | > < ` o $( ) non può essere coperto da una regola di prefisso.
+fn ha_concatenazioni(cmd: &str) -> bool {
+    cmd.contains(|c: char| matches!(c, ';' | '&' | '|' | '>' | '<' | '`' | '\n' | '\r'))
+        || cmd.contains("$(")
+}
+
+fn autorizza_comando(cmd: &str, si: bool) -> bool {
+    if si {
+        return true;
+    }
+    let sicuro = !ha_concatenazioni(cmd);
+    if sicuro {
+        let regola = comandi_permessi()
+            .into_iter()
+            .find(|p| cmd == p || cmd.starts_with(&format!("{p} ")));
+        if let Some(p) = regola {
+            println!("(consentito dalla regola salvata «{p}»)");
+            return true;
+        }
+    }
+    let prefisso = prefisso_comando(cmd);
+    let domanda = format!(
+        "Eseguire questo comando? (la scelta a sempre vale per i comandi che iniziano con «{prefisso}» in questa cartella)"
+    );
+    match chiedi_scelta(&domanda) {
+        Scelta::Si => true,
+        Scelta::No => false,
+        Scelta::Sempre => {
+            if sicuro && !prefisso.is_empty() {
+                let mut lista = comandi_permessi();
+                if !lista.contains(&prefisso) {
+                    lista.push(prefisso.clone());
+                    salva_comandi_permessi(&lista);
+                }
+                println!(
+                    "Regola salvata: comandi che iniziano con «{prefisso}» in questa cartella."
+                );
+            } else {
+                println!("Regola non salvata: il comando concatena altri comandi. Approvato solo questa volta.");
+            }
+            true
+        }
+    }
+}
+
+fn autorizza_scrittura(p: &str, si: bool, domanda: &str) -> bool {
+    if si {
+        return true;
+    }
+    let dentro = dentro_cwd(p);
+    if dentro && SCRITTURE_SESSIONE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let domanda = format!(
+        "{domanda} (la scelta a sempre vale per le scritture nella cartella di lavoro, per questa sessione)"
+    );
+    match chiedi_scelta(&domanda) {
+        Scelta::Si => true,
+        Scelta::No => false,
+        Scelta::Sempre => {
+            if dentro {
+                SCRITTURE_SESSIONE.store(true, Ordering::Relaxed);
+                println!("Scritture nella cartella di lavoro consentite per questa sessione.");
+            } else {
+                println!("Fuori dalla cartella di lavoro il permesso non si salva: approvato solo questa volta.");
+            }
+            true
+        }
+    }
+}
+
+/// Mostra o revoca i permessi della cartella di lavoro.
+fn mostra_permessi(revoca: bool) {
+    if revoca {
+        salva_comandi_permessi(&[]);
+        SCRITTURE_SESSIONE.store(false, Ordering::Relaxed);
+        println!("Permessi revocati per questa cartella e per le scritture di questa sessione.");
+        return;
+    }
+    let comandi = comandi_permessi();
+    println!(
+        "Scritture nella cartella per questa sessione: {}",
+        if SCRITTURE_SESSIONE.load(Ordering::Relaxed) {
+            "sì"
+        } else {
+            "no"
+        }
+    );
+    if comandi.is_empty() {
+        println!("Comandi sempre consentiti in questa cartella: nessuno.");
+    } else {
+        println!("Comandi sempre consentiti in questa cartella:");
+        for c in &comandi {
+            println!("  - {c}");
+        }
+    }
+    println!("/permessi revoca per cancellarli.");
+}
+
 fn comando(cmd: &str, si: bool) -> Esito {
     println!("\n$ {cmd}");
-    if !si && !conferma("Eseguire questo comando?") {
+    if !autorizza_comando(cmd, si) {
         return Esito {
             riga: "comando annullato".into(),
             testo: "L'utente ha rifiutato il comando.".into(),
@@ -1124,5 +1410,57 @@ fn comando(cmd: &str, si: bool) -> Esito {
     Esito {
         riga: format!("comando eseguito, uscita {codice}"),
         testo: format!("uscita {codice}\n{testo}"),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn jolly_e_uguaglianza() {
+        assert!(corrisponde("target", "target"));
+        assert!(!corrisponde("target", "targets"));
+        assert!(corrisponde("*.log", "build.log"));
+        assert!(!corrisponde("*.log", "build.txt"));
+        assert!(corrisponde("tmp*", "tmp_file"));
+        assert!(corrisponde("a*b", "axxb"));
+        assert!(!corrisponde("a*b", "axxc"));
+    }
+
+    #[test]
+    fn prefisso_di_sottocomando() {
+        assert_eq!(prefisso_comando("cargo test --quiet"), "cargo test");
+        assert_eq!(prefisso_comando("git status"), "git status");
+        assert_eq!(prefisso_comando("dir E:\\"), "dir");
+        assert_eq!(prefisso_comando(""), "");
+    }
+
+    #[test]
+    fn concatenazioni_non_coperte() {
+        assert!(ha_concatenazioni("cargo test; rm -rf x"));
+        assert!(ha_concatenazioni("dir | more"));
+        assert!(ha_concatenazioni("echo $(whoami)"));
+        assert!(!ha_concatenazioni("cargo test --quiet"));
+    }
+
+    #[test]
+    fn ricerca_regex_ed_estensioni() {
+        let dir = std::env::temp_dir().join(format!("spartacus_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("a.rs"), "fn ciao() {}\nfn altro() {}\n").unwrap();
+        fs::write(dir.join("b.txt"), "ciao dal testo\n").unwrap();
+        let d = dir.display().to_string();
+        let solo_rs = cerca("ciao", &d, false, "rs");
+        assert!(
+            solo_rs.riga.contains("1 righe in 1 file"),
+            "{}",
+            solo_rs.riga
+        );
+        let regex = cerca(r"fn \w+\(\)", &d, true, "");
+        assert!(regex.riga.contains("2 righe in 1 file"), "{}", regex.riga);
+        let errata = cerca("(", &d, true, "");
+        assert!(errata.riga.contains("non valida") || errata.testo.contains("non valida"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
