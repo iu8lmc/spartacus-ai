@@ -1,0 +1,71 @@
+name: release
+
+# Si attiva quando si pubblica un tag v* (es. v0.1.0): compila spartacus-code per Windows, Linux e macOS
+# e crea una release con i file e i checksum SHA-256.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            nome: spartacus-code-windows-x64.exe
+            file: spartacus-code.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            nome: spartacus-code-linux-x64
+            file: spartacus-code
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            nome: spartacus-code-macos-arm64
+            file: spartacus-code
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            nome: spartacus-code-macos-x64
+            file: spartacus-code
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: code-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Compila
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Rinomina il file
+        shell: bash
+        run: cp "target/${{ matrix.target }}/release/${{ matrix.file }}" "${{ matrix.nome }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.nome }}
+          path: code-rust/${{ matrix.nome }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: file
+          merge-multiple: true
+      - name: Checksum e pubblicazione
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd file
+          sha256sum spartacus-code-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" --title "Spartacus Code ${GITHUB_REF_NAME}" \
+            --notes "Spartacus Code: riga di comando con shell interattiva. Scarica il file del tuo sistema, rendilo eseguibile (Linux/macOS: chmod +x) e verifica il checksum in SHA256SUMS.txt. Il motore locale richiede la chat di Spartacus su 127.0.0.1:8090; il motore Claude richiede la variabile ANTHROPIC_API_KEY." \
+            spartacus-code-* SHA256SUMS.txt
