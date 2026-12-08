@@ -100,7 +100,12 @@ fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
 }
 
 pub fn run(o: Opzioni) {
-    let mut motore = o.motore.clone();
+    let config = leggi_config();
+    // il motore predefinito può essere scelto nel file di configurazione; --motore sulla riga di comando prevale
+    let mut motore = match (o.motore.as_str(), config["motore"].as_str()) {
+        ("spartacuscode", Some("claude")) => "claude".to_string(),
+        _ => o.motore.clone(),
+    };
     if motore == "claude" {
         println!("ATTENZIONE: con il motore claude il contenuto dei file che il modello legge e le richieste escono dal PC verso Anthropic.");
         if !o.si && !conferma("Usare il motore claude?") {
@@ -109,9 +114,12 @@ pub fn run(o: Opzioni) {
         }
     }
     // comando dei test dopo ogni modifica: rilevato dalla cartella, cambiabile con /test
-    let mut test_cmd = rileva_test();
+    let mut test_cmd = config["test"]
+        .as_str()
+        .map(String::from)
+        .or_else(rileva_test);
     let mut storia = vec![json!({"role": "system", "content": costruisci_sistema()})];
-    let sessione = file_sessione();
+    let mut sessione = file_sessione();
     if let Some(prec) = carica_sessione(&sessione) {
         println!(
             "(ripresa la conversazione precedente di questa cartella: {} messaggi. /reset per ricominciare)",
@@ -150,7 +158,14 @@ pub fn run(o: Opzioni) {
         let _ = editor.add_history_entry(riga.as_str());
         let _ = editor.save_history(&cronologia);
         match riga.as_str() {
-            "/esci" => break,
+            "/esci" => {
+                riepilogo_token();
+                break;
+            }
+            "/sessioni" => {
+                elenca_sessioni();
+                continue;
+            }
             "/aiuto" => {
                 banner(&motore, o.si);
                 continue;
@@ -194,6 +209,25 @@ pub fn run(o: Opzioni) {
                 continue;
             }
             _ => {}
+        }
+        if let Some(nome) = riga.strip_prefix("/riprendi ") {
+            let nome = nome.trim();
+            let p = cartella_dati()
+                .join("sessioni")
+                .join(format!("{nome}.json"));
+            match carica_sessione(&p) {
+                Some(msgs) => {
+                    storia.truncate(1);
+                    storia.extend(msgs);
+                    sessione = p;
+                    println!(
+                        "Ripresa la sessione «{nome}» ({} messaggi).",
+                        storia.len() - 1
+                    );
+                }
+                None => println!("Sessione «{nome}» non trovata. Usa /sessioni per l'elenco."),
+            }
+            continue;
         }
         if let Some(c) = riga.strip_prefix("/test ") {
             let c = c.trim();
@@ -329,7 +363,7 @@ fn chiedi_locale(
         .map(|(n, d, p)| json!({"type": "function", "function": {"name": n, "description": d, "parameters": p}}))
         .collect();
     let corpo = json!({"model": "x", "messages": msgs, "tools": strumenti, "max_tokens": 4000,
-                       "temperature": 0.2, "stream": true,
+                       "temperature": 0.2, "stream": true, "stream_options": {"include_usage": true},
                        "chat_template_kwargs": {"enable_thinking": false}});
     let mut testo = String::new();
     // per ogni chiamata: (id, nome, argomenti in testo)
@@ -340,6 +374,12 @@ fn chiedi_locale(
         if let Some(e) = d.get("error") {
             errore = Some(e.to_string());
             return;
+        }
+        if let Some(u) = d.get("usage").filter(|u| u.is_object()) {
+            conta_token(
+                u["prompt_tokens"].as_u64().unwrap_or(0),
+                u["completion_tokens"].as_u64().unwrap_or(0),
+            );
         }
         let delta = &d["choices"][0]["delta"];
         if let Some(t) = delta["content"].as_str() {
@@ -434,7 +474,14 @@ fn chiedi_claude(
                     );
                 }
             }
+            Some("message_delta") => {
+                conta_token(0, d["usage"]["output_tokens"].as_u64().unwrap_or(0));
+            }
             Some("message_start") => {
+                conta_token(
+                    d["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0),
+                    0,
+                );
                 uso = d["message"]["usage"].clone();
             }
             Some("content_block_delta") => {
@@ -1198,6 +1245,73 @@ fn ricorda(testo: &str, si: bool) -> Esito {
             testo: "Fatto salvato in memoria.".into(),
         },
         Err(e) => errore(format!("memoria non salvata: {e}")),
+    }
+}
+
+/// Token letti e scritti dai motori in questa sessione (come li dichiara ciascun server).
+static TOKEN_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOKEN_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn conta_token(entrata: u64, uscita: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TOKEN_IN.fetch_add(entrata, Relaxed);
+    TOKEN_OUT.fetch_add(uscita, Relaxed);
+}
+
+fn riepilogo_token() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (i, o) = (TOKEN_IN.load(Relaxed), TOKEN_OUT.load(Relaxed));
+    if i + o > 0 {
+        println!("Token in questa sessione: {i} in, {o} out (come dichiarati dai motori).");
+    }
+}
+
+/// Il file di configurazione dei dati: motore predefinito, comando dei test. Assente = nessuna impostazione.
+fn leggi_config() -> Value {
+    fs::read_to_string(cartella_dati().join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Elenca le sessioni salvate, la più recente prima, con il numero di messaggi.
+fn elenca_sessioni() {
+    let dir = cartella_dati().join("sessioni");
+    let mut voci: Vec<(String, usize, u64)> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
+        .map(|e| {
+            let nome = e
+                .path()
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let msgs = fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let quando = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (nome, msgs, quando)
+        })
+        .collect();
+    if voci.is_empty() {
+        println!("Nessuna sessione salvata.");
+        return;
+    }
+    voci.sort_by(|a, b| b.2.cmp(&a.2));
+    println!("Sessioni salvate (per riprenderne una: /riprendi <nome>):");
+    for (nome, msgs, quando) in voci.iter().take(20) {
+        println!("  {nome}  ({msgs} messaggi, modificata al tempo {quando})");
     }
 }
 
