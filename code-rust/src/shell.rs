@@ -198,7 +198,7 @@ pub fn run(o: Opzioni) {
                 continue;
             }
             "/annulla" => {
-                annulla();
+                annulla(1);
                 continue;
             }
             "/test" => {
@@ -209,6 +209,13 @@ pub fn run(o: Opzioni) {
                 continue;
             }
             _ => {}
+        }
+        if let Some(n) = riga.strip_prefix("/annulla ") {
+            match n.trim().parse::<usize>() {
+                Ok(n) if n > 0 => annulla(n),
+                _ => println!("Usa /annulla oppure /annulla <numero di modifiche>."),
+            }
+            continue;
         }
         if let Some(nome) = riga.strip_prefix("/riprendi ") {
             let nome = nome.trim();
@@ -1109,7 +1116,21 @@ fn registra_copia(path: &Path, vecchio: Option<&str>) {
 
 /// Riporta il file dell'ultima modifica com'era prima. Un file creato da zero viene rimosso.
 /// Chiede sempre conferma, anche con --si, perché è una scrittura.
-fn annulla() {
+/// Annulla le ultime `n` modifiche, dalla più recente. Si ferma quando il registro è vuoto.
+fn annulla(n: usize) {
+    for _ in 0..n {
+        let fatti = fs::read_to_string(registro_path())
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        if fatti == 0 {
+            println!("Non ci sono altre modifiche da annullare.");
+            return;
+        }
+        annulla_una();
+    }
+}
+
+fn annulla_una() {
     let contenuto = fs::read_to_string(registro_path()).unwrap_or_default();
     let mut righe: Vec<&str> = contenuto.lines().filter(|l| !l.trim().is_empty()).collect();
     let Some(ultima) = righe.last().copied() else {
