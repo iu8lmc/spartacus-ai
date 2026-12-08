@@ -27,7 +27,9 @@ Nella sessione scrivi la richiesta e il modello può usare cinque strumenti:
 - `write_file`: scrive un file. Mostra il diff e chiede conferma. Prima salva l'originale nei backup;
 - `run_command`: esegue un comando (PowerShell su Windows). Mostra il comando e chiede conferma.
 
-Comandi della sessione: `/motore locale|claude`, `/reset` (azzera la conversazione), `/aiuto`, `/esci`.
+Comandi della sessione: `/motore locale|claude`, `/reset` (azzera la conversazione), `/annulla` (riporta il file dell'ultima modifica com'era, con conferma), `/test [comando|off]` (comando lanciato dopo ogni modifica riuscita; rilevato da Cargo.toml, package.json o pyproject.toml), `/aiuto`, `/esci`.
+
+Dopo ogni modifica riuscita, se c'è un comando di test, il programma lo lancia (chiede conferma, salvo `--si`) e rimanda l'esito al modello, che può correggere. `read_file` legge a pagine di circa 4.500 caratteri con i numeri di riga; per i file lunghi il modello chiama di nuovo con `da`.
 
 - Le letture e le ricerche non chiedono conferma. Le scritture e i comandi la chiedono sempre, salvo `--si`.
 - Con il motore claude il contenuto dei file letti esce dal PC: lo script lo segnala e chiede conferma prima di passarci.

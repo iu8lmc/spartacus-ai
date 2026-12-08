@@ -72,8 +72,8 @@ fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "read_file",
-            "Legge un file di testo e restituisce il suo contenuto.",
-            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+            "Legge un file di testo, a pagine di circa 4.500 caratteri, con i numeri di riga. Per i file lunghi usa da (prima riga, dal numero 1) e righe (quante righe). Se la risposta dice che il file continua, chiama di nuovo con da = ultima riga mostrata + 1.",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "da": {"type": "integer", "description": "prima riga da leggere, dal numero 1"}, "righe": {"type": "integer", "description": "quante righe al massimo; 0 o assente = fino al limite della pagina"}}, "required": ["path"]}),
         ),
         (
             "search",
@@ -102,6 +102,8 @@ pub fn run(o: Opzioni) {
             println!("Uso il motore locale.");
         }
     }
+    // comando dei test dopo ogni modifica: rilevato dalla cartella, cambiabile con /test
+    let mut test_cmd = rileva_test();
     let mut storia = vec![json!({"role": "system", "content": costruisci_sistema()})];
     let sessione = file_sessione();
     if let Some(prec) = carica_sessione(&sessione) {
@@ -140,7 +142,31 @@ pub fn run(o: Opzioni) {
                 println!("Conversazione azzerata.");
                 continue;
             }
+            "/annulla" => {
+                annulla();
+                continue;
+            }
+            "/test" => {
+                match &test_cmd {
+                    Some(c) => println!("Test dopo ogni modifica: {c}  (/test off per disattivarli)"),
+                    None => println!("Nessun test rilevato in questa cartella. Usa /test <comando> per indicarne uno."),
+                }
+                continue;
+            }
             _ => {}
+        }
+        if let Some(c) = riga.strip_prefix("/test ") {
+            let c = c.trim();
+            test_cmd = if c == "off" {
+                None
+            } else {
+                Some(c.to_string())
+            };
+            println!(
+                "Test dopo ogni modifica: {}",
+                test_cmd.as_deref().unwrap_or("disattivati")
+            );
+            continue;
         }
         if let Some(m) = riga.strip_prefix("/motore ") {
             let m = m.trim();
@@ -183,8 +209,16 @@ pub fn run(o: Opzioni) {
                 break;
             }
             for c in &turno.chiamate {
-                let esito = esegui(c, o.si);
+                let mut esito = esegui(c, o.si);
                 println!("  · {}", esito.riga);
+                // dopo una scrittura riuscita il modello vede subito se i test passano, e può correggere
+                let scritto =
+                    esito.riga.starts_with("scritto ") || esito.riga.starts_with("modificato ");
+                if let (true, Some(t)) = (scritto, test_cmd.as_deref()) {
+                    let t_esito = comando(t, o.si);
+                    esito.testo.push_str("\n\nTest dopo la modifica:\n");
+                    esito.testo.push_str(&t_esito.testo);
+                }
                 storia.push(json!({"role": "tool", "tool_call_id": c.id.clone(),
                                    "content": tronca(&esito.testo, MAX_RISULTATO)}));
             }
@@ -202,7 +236,7 @@ fn banner(motore: &str, si: bool) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!("spartacus-code · motore {motore} · cartella {cartella}");
-    println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /aiuto, /esci.");
+    println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /annulla, /test, /aiuto, /esci.");
     if si {
         println!("Attenzione: --si attivo, scritture e comandi partono senza conferma.");
     } else {
@@ -506,7 +540,10 @@ fn esegui(c: &Chiamata, si: bool) -> Esito {
     let arg = |k: &str| c.argomenti[k].as_str().unwrap_or("").to_string();
     match c.nome.as_str() {
         "list_dir" => lista(&arg("path")),
-        "read_file" => leggi_file(&arg("path")),
+        "read_file" => {
+            let num = |k: &str, d: usize| c.argomenti[k].as_u64().map(|n| n as usize).unwrap_or(d);
+            leggi_file(&arg("path"), num("da", 1), num("righe", 0))
+        }
         "search" => cerca(&arg("text"), &arg("path")),
         "write_file" => scrivi(&arg("path"), &arg("content"), si),
         "ricorda" => ricorda(&arg("testo"), si),
@@ -542,20 +579,52 @@ fn lista(p: &str) -> Esito {
     }
 }
 
-fn leggi_file(p: &str) -> Esito {
-    match fs::read(p) {
-        Err(e) => errore(format!("read_file {p}: {e}")),
-        Ok(d) => {
-            if d.contains(&0) {
-                return errore(format!("{p}: file binario, non letto"));
-            }
-            let t = String::from_utf8_lossy(&d).to_string();
-            let righe = t.lines().count();
-            Esito {
-                riga: format!("lettura di {p} ({righe} righe)"),
-                testo: t,
-            }
+/// Legge una pagina di un file: righe numerate a partire da `da`, fino a `righe` righe (0 = nessun limite)
+/// o al limite di caratteri della pagina. Dice dove si ferma, così il modello può chiedere la pagina successiva.
+fn leggi_file(p: &str, da: usize, righe: usize) -> Esito {
+    const PAGINA: usize = 4_500;
+    let d = match fs::read(p) {
+        Err(e) => return errore(format!("read_file {p}: {e}")),
+        Ok(d) => d,
+    };
+    if d.contains(&0) {
+        return errore(format!("{p}: file binario, non letto"));
+    }
+    let t = String::from_utf8_lossy(&d).to_string();
+    let tutte: Vec<&str> = t.lines().collect();
+    let totale = tutte.len();
+    let inizio = da.max(1);
+    if totale > 0 && inizio > totale {
+        return errore(format!(
+            "read_file {p}: il file ha {totale} righe, da={inizio} è oltre la fine"
+        ));
+    }
+    let mut out = String::new();
+    let mut lette = 0usize;
+    for (i, riga) in tutte.iter().enumerate().skip(inizio - 1) {
+        if righe > 0 && lette >= righe {
+            break;
         }
+        let r = tronca(riga, PAGINA);
+        let nuova = format!("{:>5}  {}\n", i + 1, r);
+        if lette > 0 && out.len() + nuova.len() > PAGINA {
+            break;
+        }
+        out.push_str(&nuova);
+        lette += 1;
+    }
+    let ultima = inizio - 1 + lette;
+    let coda = if ultima < totale {
+        format!(
+            "\n[continua: per le righe successive usa da={}]",
+            ultima + 1
+        )
+    } else {
+        String::new()
+    };
+    Esito {
+        riga: format!("lettura di {p} (righe {inizio}-{ultima} di {totale})"),
+        testo: format!("{out}{coda}"),
     }
 }
 
@@ -662,25 +731,16 @@ fn scrivi(p: &str, nuovo: &str, si: bool) -> Esito {
         _ => nuovo.to_string(),
     };
     let nuovo = nuovo.as_str();
-    if let Some(v) = &vecchio {
-        let cartella = cartella_copie();
-        let _ = fs::create_dir_all(&cartella);
-        let stampa = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let nome = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let _ = fs::write(cartella.join(format!("{nome}.{stampa}")), v);
-    }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             let _ = fs::create_dir_all(dir);
         }
     }
-    match fs::write(path, nuovo) {
+    let fatto = fs::write(path, nuovo);
+    if fatto.is_ok() {
+        registra_copia(path, vecchio.as_deref());
+    }
+    match fatto {
         Ok(()) => Esito {
             riga: format!("scritto {p} ({} righe)", nuovo.lines().count()),
             testo: "File scritto.".into(),
@@ -714,23 +774,114 @@ fn modifica(p: &str, vecchio_testo: &str, nuovo_testo: &str, si: bool) -> Esito 
             testo: "L'utente ha rifiutato la modifica.".into(),
         };
     }
-    let cartella = cartella_copie();
-    let _ = fs::create_dir_all(&cartella);
-    let stampa = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let nome = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".into());
-    let _ = fs::write(cartella.join(format!("{nome}.{stampa}")), &testo);
-    match fs::write(path, &nuovo) {
+    let fatto = fs::write(path, &nuovo);
+    if fatto.is_ok() {
+        registra_copia(path, Some(&testo));
+    }
+    match fatto {
         Ok(()) => Esito {
             riga: format!("modificato {p}"),
             testo: "Modifica applicata.".into(),
         },
         Err(e) => errore(format!("scrittura di {p} fallita: {e}")),
+    }
+}
+
+/// Il registro delle modifiche: una riga JSON per scrittura, con il file, la copia dell'originale (se c'era)
+/// e l'ora. `/annulla` legge l'ultima riga e riporta il file com'era.
+fn registro_path() -> std::path::PathBuf {
+    cartella_copie().join("registro.jsonl")
+}
+
+fn registra_copia(path: &Path, vecchio: Option<&str>) {
+    let dir = cartella_copie();
+    let _ = fs::create_dir_all(&dir);
+    let adesso = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let assoluto = std::env::current_dir().unwrap_or_default().join(path);
+    let copia = vecchio.map(|v| {
+        let nome = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let nome = format!("{nome}.{}.{}", adesso.as_secs(), adesso.subsec_nanos());
+        let _ = fs::write(dir.join(&nome), v);
+        nome
+    });
+    let voce = json!({"percorso": assoluto.display().to_string(), "copia": copia, "quando": adesso.as_secs()});
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(registro_path())
+    {
+        let _ = writeln!(f, "{voce}");
+    }
+}
+
+/// Riporta il file dell'ultima modifica com'era prima. Un file creato da zero viene rimosso.
+/// Chiede sempre conferma, anche con --si, perché è una scrittura.
+fn annulla() {
+    let contenuto = fs::read_to_string(registro_path()).unwrap_or_default();
+    let mut righe: Vec<&str> = contenuto.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(ultima) = righe.last().copied() else {
+        println!("Niente da annullare.");
+        return;
+    };
+    let voce: Value = match serde_json::from_str(ultima) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Registro delle modifiche illeggibile.");
+            return;
+        }
+    };
+    let percorso = voce["percorso"].as_str().unwrap_or("").to_string();
+    let p = Path::new(&percorso);
+    let attuale = fs::read_to_string(p).unwrap_or_default();
+    let ripristino: Option<String> = match voce["copia"].as_str() {
+        Some(nome) => match fs::read_to_string(cartella_copie().join(nome)) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                println!("Copia dell'originale non trovata: {e}");
+                return;
+            }
+        },
+        None => None,
+    };
+    println!("\n--- annullamento di {percorso}");
+    mostra_diff(&attuale, ripristino.as_deref().unwrap_or(""));
+    if !conferma("Annullare l'ultima modifica?") {
+        println!("Annullamento non fatto.");
+        return;
+    }
+    let esito = match &ripristino {
+        Some(t) => fs::write(p, t),
+        None => fs::remove_file(p),
+    };
+    match esito {
+        Ok(()) => {
+            righe.pop();
+            let nuovo = righe.iter().map(|l| format!("{l}\n")).collect::<String>();
+            let _ = fs::write(registro_path(), nuovo);
+            println!("Annullata la modifica di {percorso}.");
+        }
+        Err(e) => println!("Annullamento fallito: {e}"),
+    }
+}
+
+/// Il comando dei test rilevato dai file della cartella. Si cambia con /test <comando> o si spegne con /test off.
+fn rileva_test() -> Option<String> {
+    if Path::new("Cargo.toml").exists() {
+        Some("cargo test --quiet".into())
+    } else if Path::new("package.json").exists() {
+        Some("npm test --silent".into())
+    } else if ["pyproject.toml", "setup.py", "pytest.ini"]
+        .iter()
+        .any(|f| Path::new(f).exists())
+    {
+        Some("python -m pytest -q".into())
+    } else {
+        None
     }
 }
 
