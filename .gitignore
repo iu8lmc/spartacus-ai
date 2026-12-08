@@ -6,3 +6,6 @@ __pycache__/
 dump/
 code/copie/
 web/copie/
+code/build/
+code/*.egg-info/
+code/dist/
