@@ -29,6 +29,8 @@ class Gestore(BaseHTTPRequestHandler):
     porta = 8090
     motore = ("127.0.0.1", 8190)
     ui = Path(".")
+    veloce, lungo = "", ""                             # nomi dei due modelli del server di PolyStrata (switch_on_request)
+    contesto_veloce, contesto_lungo = 16384, 1048576
 
     def _ammessa(self):
         host_ok = (self.headers.get("Host") or "").lower() in (f"127.0.0.1:{self.porta}", f"localhost:{self.porta}")
@@ -55,18 +57,49 @@ class Gestore(BaseHTTPRequestHandler):
         tipo = TIPI.get(p.suffix.lower()) or mimetypes.guess_type(p.name)[0] or "application/octet-stream"
         self._invia(200, p.read_bytes(), tipo)
 
+    def _chiedi(self, metodo, corpo):
+        c = http.client.HTTPConnection(*self.motore, timeout=None)
+        c.request(metodo, self.path, body=corpo, headers={"Content-Type": "application/json"})
+        return c, c.getresponse()
+
+    def _scegli(self, corpo):
+        """Con due motori: il lungo per una richiesta che non sta nel contesto del veloce, il veloce per le altre."""
+        if not self.lungo or not self.path.startswith("/v1/chat/completions"):
+            return corpo, False
+        try:
+            d = json.loads(corpo)
+        except ValueError:
+            return corpo, False
+        lunga = len(corpo) / 3.0 > 0.8 * self.contesto_veloce   # circa 3 caratteri per token, con margine
+        d["model"] = self.lungo if lunga else self.veloce
+        return json.dumps(d).encode(), lunga
+
     def _inoltra(self, metodo):
         corpo = None
         if metodo == "POST":
             corpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        c = http.client.HTTPConnection(*self.motore, timeout=None)
+            corpo, lunga = self._scegli(corpo)
         try:
-            c.request(metodo, self.path, body=corpo, headers={"Content-Type": "application/json"})
-            r = c.getresponse()
+            c, r = self._chiedi(metodo, corpo)
+            if self.lungo and metodo == "POST" and r.status == 400 and not lunga:
+                testo = r.read()
+                if re.search(rb"exceeds the context", testo):  # non sta nel veloce: si passa al motore lungo
+                    c.close()
+                    d = json.loads(corpo); d["model"] = self.lungo
+                    c, r = self._chiedi(metodo, json.dumps(d).encode())
+                else:
+                    c.close()
+                    return self._invia(400, testo, r.getheader("Content-Type") or "application/json")
         except OSError as e:
             msg = json.dumps({"error": {"code": 503, "message": f"il motore non risponde: {e}"}}).encode()
             return self._invia(503, msg, "application/json")
         tipo = r.getheader("Content-Type") or "application/json"
+        if metodo == "GET" and self.lungo and self.path.startswith("/props") and r.status == 200:
+            d = json.loads(r.read()); c.close()             # la pagina accorcia le conversazioni al contesto che legge qui
+            d.setdefault("default_generation_settings", {})["n_ctx"] = self.contesto_lungo
+            if "n_ctx" in d:
+                d["n_ctx"] = self.contesto_lungo
+            return self._invia(200, json.dumps(d).encode(), "application/json")
         if r.status >= 400:
             testo = r.read()
             m = re.search(rb"prompt \((\d+) tokens\).*?context \((\d+)\)", testo)
@@ -116,9 +149,15 @@ def main():
     ap.add_argument("--porta", type=int, default=8090)
     ap.add_argument("--motore", default="http://127.0.0.1:8190")
     ap.add_argument("--ui", default=str(Path(__file__).resolve().parent / "ui"))
+    ap.add_argument("--veloce", default="", help="nome del modello veloce nel server di PolyStrata")
+    ap.add_argument("--lungo", default="", help="nome del modello con il contesto lungo (vuoto: un solo modello)")
+    ap.add_argument("--contesto-veloce", type=int, default=16384)
+    ap.add_argument("--contesto-lungo", type=int, default=1048576)
     a = ap.parse_args()
     u = urllib.parse.urlsplit(a.motore)
     Gestore.porta, Gestore.motore, Gestore.ui = a.porta, (u.hostname, u.port or 80), Path(a.ui).resolve()
+    Gestore.veloce, Gestore.lungo = a.veloce, a.lungo
+    Gestore.contesto_veloce, Gestore.contesto_lungo = a.contesto_veloce, a.contesto_lungo
     s = ThreadingHTTPServer(("127.0.0.1", a.porta), Gestore)
     print(f"spartacus_chat su http://127.0.0.1:{a.porta}, pagina da {Gestore.ui}, motore {a.motore}", flush=True)
     s.serve_forever()

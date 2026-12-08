@@ -33,6 +33,13 @@ llama-server -m MODELLO.gguf --port 8090 --path ui ...
 Con PolyStrata al posto di `llama-server`: avviare il suo server OpenAI (`terminal/serve/server.py --engine strata
 --config <config.json> --port 8190`), poi `python -I spartacus_chat.py --porta 8090 --motore http://127.0.0.1:8190`.
 
+Contesto lungo: due file `strata-<nome>.json` nella stessa cartella, uno veloce (per esempio `--max-context 16384`) e
+uno lungo (`--max-context 1048576 --basinkv`), tutti e due con `"switch_on_request": true` e un proprio
+`model_name`. Poi `spartacus_chat.py ... --veloce <nome veloce> --lungo <nome lungo>`: ogni richiesta va al veloce, e
+passa al lungo quando non ci sta (stima dalla lunghezza, o rifiuto del veloce per contesto pieno). Il server carica un
+motore alla volta, quindi il passaggio dall'uno all'altro richiede qualche decina di secondi. `--contesto-veloce` e
+`--contesto-lungo` dicono al proxy le due misure (default 16384 e 1048576).
+
 ## Ricerca
 
 Senza chiave la ricerca usa Wikipedia (italiano e inglese) e le risposte immediate dell'API pubblica di DuckDuckGo:

@@ -7,10 +7,14 @@ strumenti che usiamo per misurarlo. Non commerciale.
 - Velocità misurata del modello Qwen4-35B-A3B su RTX 3060 Ti 8 GB, nostro fork di llama.cpp e Q4_K_XL: circa
   46–50 token/s.
 - Con il motore `strata-poly` di [PolyStrata](https://github.com/simplexai-labs/PolyStrata) (MIT), il UD-Q3_K_XL e le
-  opzioni trovate dalla ricerca automatica: **82,1 token/s di media su tre giri ripetuti** (78,5 / 87,3 / 80,4), con
-  `--tail-skip 4`, che salta alcuni esperti e cambia un poco le risposte (KL 0,061 contro 0,040 senza opzioni). Senza
-  opzioni che cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è quindi superato in media, non in ogni
-  giro, e solo con un'opzione che costa qualità.
+  opzioni trovate dalla ricerca automatica (`--tail-skip 3 --defer-rank 4 --window 6 --lock-experts --vram-pool`):
+  **85,8 token/s di media, sei giri su sei sopra 80** (da 83,9 a 88,6). `--tail-skip` salta alcuni esperti e cambia un
+  poco le risposte: KL 0,062–0,071, al limite di 0,07 che ci siamo dati, contro 0,040 senza opzioni. Senza opzioni che
+  cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è quindi raggiunto in ogni giro, ma solo con
+  un'opzione che costa qualità, e su una singola domanda si scende fino a 77,2.
+- Contesto: fino a 1.048.576 token con BasinKV di PolyStrata (KV in RAM), circa 71 token/s sulle domande brevi; lettura
+  di un prompt da 200 mila token in 6 minuti, con la risposta giusta a una domanda su un dettaglio nascosto nel testo.
+  La chat usa il contesto lungo solo quando serve (vedi `docs/RESULTS.md`).
 - Il drafter DFlash2 è integrato ma **non migliora** la velocità (vedi `docs/RESULTS.md`).
 - Auto-regolazione: `tools/spartacus_tune.py` (llama.cpp) e `tools/spartacus_autopoly.py` (strata-poly) provano da
   soli le impostazioni, misurano velocità e qualità e tengono la migliore. Un sistema che riscrive il proprio codice

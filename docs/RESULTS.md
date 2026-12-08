@@ -215,13 +215,65 @@ Medie e deviazioni ricalcolate a parte in Python. Le tre opzioni senza perdita d
 conferma (0,080) supera il limite di 0,07 che nella ricerca era stato appena rispettato (0,070): anche la misura di
 qualità varia tra una prova e l'altra. Entro il limite resta `--tail-skip 4`, 82,1 token/s, con giri da 78,5 a 87,3.
 
-### La chat sul motore veloce
+### Seconda conferma: cinque candidati, tre giri a turno
+
+Tutti con `--window 6 --lock-experts --vram-pool`; stesso metodo della conferma precedente.
+
+| Configurazione | giri (token/s) | media | dev. std | KL | stesso token |
+|---|---|---|---|---|---|
+| `--tail-skip 4 --defer-rank 4` | 82,1 / 77,5 / 79,6 | 79,7 | 2,3 | 0,054 | 93,2% |
+| `--tail-skip 3 --defer-rank 4` | 85,4 / 88,6 / 85,8 | **86,6** | 1,7 | 0,062 | 92,8% |
+| `--tail-skip 3` | 88,3 / 82,1 / 85,0 | 85,1 | 3,1 | 0,071 | 91,8% |
+| `--tail-skip 4 --defer-rank 4 --cold-q2-lut` | 77,2 / 81,3 / 85,6 | 81,4 | 4,2 | 0,065 | 91,2% |
+| `--skip-weight 0.05 --defer-rank 4` | 72,9 / 72,7 / 77,0 | 74,2 | 2,4 | 0,050 | 93,5% |
+
+`--tail-skip 4 --defer-rank 4`, la configurazione della chat fino a questa prova, scende sotto 80 in due giri su tre.
+`--tail-skip 3 --defer-rank 4` è stata misurata poi in altri tre giri (85,4 e 84,4 in una serie di due, 83,9 in una
+prova a parte): **sei giri su sei sopra 80, da 83,9 a 88,6, media 85,8** (514,5 / 6, contata due volte). Il prezzo è
+la qualità: KL 0,062 in questa serie e 0,071 nella successiva, cioè al limite di 0,07, contro 0,040 del Q3_K_XL senza
+opzioni; il token più probabile resta uguale al riferimento nel 91–93% dei passi. Su una singola domanda la velocità
+scende fino a 77,2.
+
+## Contesto da 1.048.576 token (BasinKV, 8 dicembre 2026)
+
+Il Qwen4-35B-A3B dichiara `context_length` 1.048.576 nel GGUF. Su 8 GB la cache KV di un milione di token non sta in
+VRAM: `strata-poly --basinkv` tiene nella scheda solo 2.048 token per strato di attenzione e il resto in RAM bloccata
+(int8), con un indice che sceglie i blocchi vecchi da riportare nella scheda. Misure sulle 4 domande brevi (un giro,
+`--tail-skip 3 --defer-rank 4 --window 6 --lock-experts --vram-pool`):
+
+| Contesto | KV nella scheda | esperti in VRAM | token/s |
+|---|---|---|---|
+| 16.384, KV normale | – | 2.238 | 83,9 |
+| 262.144, BasinKV `wht_int4` + `sphere` | 92,5 MiB | 2.251 | 76,4 |
+| 1.048.576, BasinKV `wht_int4` + `sphere` | 237,2 MiB | 2.156 | 73,0 |
+| 1.048.576, BasinKV `int8` + `quest` (default) | 765,3 MiB | 1.805 | 71,1 |
+
+In una serie a turno di due giri: 85,4 contro 67,1 token/s (KL 0,071 e 0,077). Il contesto lungo costa quindi circa il
+15–20% della velocità anche sulle domande brevi, perché l'indice toglie spazio agli esperti nella scheda.
+
+Lettura di prompt lunghi (ago nel pagliaio: una parola d'ordine in un testo di registrazioni di magazzino, domanda in
+fondo, server OpenAI di PolyStrata, BasinKV `int8` + `quest`):
+
+| Token del prompt | lettura | velocità di lettura | risposta |
+|---|---|---|---|
+| 30.432 | 21,2 s | 1.436 token/s | giusta |
+| 202.761 | 355,2 s | 571 token/s | giusta |
+
+La lettura rallenta con la lunghezza perché ogni pezzo del prompt rilegge dalla RAM tutta la storia già letta.
+
+## La chat sul motore veloce
 
 `web/spartacus_chat.py` serve la pagina della chat sulla porta 8090 e passa `/v1/*`, `/props` e `/health` al server
-OpenAI di PolyStrata (`terminal/serve/server.py --engine strata`, porta 8190), con il Q3_K_XL e
-`--window 6 --lock-experts --vram-pool --tail-skip 4 --defer-rank 4`. Attraverso la chat, risposte da 200 token:
-77,8 / 80,7 / 81,4 token/s, e 71,4 su una risposta da 62 token; primo token in circa 0,4 s. Chiamate agli strumenti in
-streaming, ricerca e lettura di una pagina provate nella pagina vera.
+OpenAI di PolyStrata (`terminal/serve/server.py --engine strata`, porta 8190), con il Q3_K_XL. Con la prima
+configurazione (`--window 6 --lock-experts --vram-pool --tail-skip 4 --defer-rank 4`), attraverso la chat, risposte da
+200 token: 77,8 / 80,7 / 81,4 token/s, e 71,4 su una risposta da 62 token; primo token in circa 0,4 s. Chiamate agli
+strumenti in streaming, ricerca e lettura di una pagina provate nella pagina vera.
+
+Ora la chat usa due configurazioni nello stesso server, una caricata alla volta (`switch_on_request` di PolyStrata):
+`spartacus-veloce` (16.384 token, `--tail-skip 3 --defer-rank 4`) e `spartacus-lungo` (1.048.576 token, BasinKV).
+Il proxy (`--veloce`, `--lungo`) manda ogni richiesta al veloce e la passa al lungo quando non ci sta: per una stima
+dalla lunghezza, oppure quando il veloce risponde che il prompt supera il contesto. A `/props` dichiara il contesto
+lungo, così la pagina accorcia le conversazioni solo oltre il milione di token.
 
 ## Pre-gating, la prova "Costas" (8 dicembre 2026) - scartata
 
