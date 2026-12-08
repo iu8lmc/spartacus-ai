@@ -99,8 +99,8 @@ pub fn run(o: Opzioni) {
     if motore == "claude" {
         println!("ATTENZIONE: con il motore claude il contenuto dei file che il modello legge e le richieste escono dal PC verso Anthropic.");
         if !o.si && !conferma("Usare il motore claude?") {
-            motore = "locale".into();
-            println!("Uso il motore locale.");
+            motore = "spartacuscode".into();
+            println!("Uso il motore spartacuscode.");
         }
     }
     // comando dei test dopo ogni modifica: rilevato dalla cartella, cambiabile con /test
@@ -179,7 +179,8 @@ pub fn run(o: Opzioni) {
         }
         if let Some(m) = riga.strip_prefix("/motore ") {
             let m = m.trim();
-            if m == "locale" {
+            if m == "spartacuscode" || m == "locale" {
+                let m = "spartacuscode";
                 motore = m.to_string();
                 println!("Motore: {motore}");
             } else if m == "claude" {
@@ -191,7 +192,7 @@ pub fn run(o: Opzioni) {
                     println!("Restiamo sul motore {motore}.");
                 }
             } else {
-                println!("Usa /motore locale oppure /motore claude.");
+                println!("Usa /motore spartacuscode oppure /motore claude.");
             }
             continue;
         }
@@ -243,7 +244,7 @@ pub fn run(o: Opzioni) {
 
 /// Il nome mostrato davanti al prompt: con il motore locale è spartacuscode, con Claude resta il nome del motore.
 fn etichetta(motore: &str) -> &str {
-    if motore == "locale" {
+    if motore != "claude" {
         "spartacuscode"
     } else {
         motore
@@ -255,7 +256,7 @@ fn banner(motore: &str, si: bool) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!("spartacuscode · motore {motore} · cartella {cartella}");
-    println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /annulla, /test, /permessi, /aiuto, /esci.");
+    println!("Scrivi una richiesta. Comandi: /motore spartacuscode|claude, /reset, /annulla, /test, /permessi, /aiuto, /esci.");
     if si {
         println!("Attenzione: --si attivo, scritture e comandi partono senza conferma.");
     } else {

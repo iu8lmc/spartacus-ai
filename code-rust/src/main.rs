@@ -1,7 +1,7 @@
 //! spartacus-code (Rust): chiede a un modello di migliorare un file e mostra la modifica prima di scriverla.
 //!
 //! Motori:
-//!   locale  (predefinito): la chat di Spartacus su 127.0.0.1:8090. Il file resta sul PC.
+//!   spartacuscode  (predefinito): la chat di Spartacus su 127.0.0.1:8090. Il file resta sul PC.
 //!   claude: l'API di Anthropic. Il file esce dal PC: prima di ogni invio chiede conferma (--si la salta).
 //!           La chiave è nella variabile d'ambiente ANTHROPIC_API_KEY.
 //!
@@ -48,7 +48,7 @@ fn usage() -> ! {
         "uso:\n  spartacus-code                       apre la shell interattiva\n  \
          spartacus-code ask  --file FILE \"richiesta\"\n  \
          spartacus-code edit --file FILE \"richiesta\"\n  \
-         opzioni: [--motore locale|claude] [--modello NOME] [--si] [--copie DIR] [--motore-url URL]"
+         opzioni: [--motore spartacuscode|claude] [--modello NOME] [--si] [--copie DIR] [--motore-url URL]"
     );
     std::process::exit(2);
 }
@@ -56,7 +56,7 @@ fn usage() -> ! {
 /// Senza argomenti, o con `shell`: sessione interattiva.
 fn avvia_shell(v: &[String]) {
     let mut o = shell::Opzioni {
-        motore: "locale".into(),
+        motore: "spartacuscode".into(),
         modello: CLAUDE_MODELLO.into(),
         locale_url: LOCALE_URL.into(),
         si: false,
@@ -87,7 +87,7 @@ fn avvia_shell(v: &[String]) {
             _ => usage(),
         }
     }
-    if o.motore != "locale" && o.motore != "claude" {
+    if o.motore != "spartacuscode" && o.motore != "locale" && o.motore != "claude" {
         usage();
     }
     shell::run(o);
@@ -106,7 +106,7 @@ fn parse() -> Args {
         comando,
         file: PathBuf::new(),
         richiesta: String::new(),
-        motore: "locale".into(),
+        motore: "spartacuscode".into(),
         modello: CLAUDE_MODELLO.into(),
         si: false,
         copie: cartella_copie(),
@@ -149,7 +149,10 @@ fn parse() -> Args {
             }
         }
     }
-    if !have_file || a.richiesta.is_empty() || (a.motore != "locale" && a.motore != "claude") {
+    if !have_file
+        || a.richiesta.is_empty()
+        || (a.motore != "spartacuscode" && a.motore != "locale" && a.motore != "claude")
+    {
         usage();
     }
     a
