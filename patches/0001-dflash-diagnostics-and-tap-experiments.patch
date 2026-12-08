@@ -1,0 +1,219 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef53..61b24b7d7 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "speculative.h"
+ 
+ #include "common.h"
+@@ -1264,6 +1265,20 @@ public:
+                     }
+                 }
+ 
++                // prova: LLAMA_DFLASH_DUMP=<file> scrive le feature iniettate (int32 n_chunk, int32 n_embd_enc, int32 pos[n_chunk], float feat[n_chunk*n_embd_enc])
++                if (const char * dump = getenv("LLAMA_DFLASH_DUMP")) {
++                    if (FILE * fd = fopen(dump, "ab")) {
++                        const int32_t hdr[2] = { n_chunk, (int32_t) n_embd_enc };
++                        fwrite(hdr, sizeof(int32_t), 2, fd);
++                        for (int32_t i = 0; i < n_chunk; ++i) {
++                            const int32_t pi = (int32_t) batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
++                            fwrite(&pi, sizeof(int32_t), 1, fd);
++                        }
++                        fwrite(features_buf.data(), sizeof(float), features_buf.size(), fd);
++                        fclose(fd);
++                    }
++                }
++
+                 batch_inject.clear();
+                 for (int32_t i = 0; i < n_chunk; ++i) {
+                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+@@ -1316,6 +1331,21 @@ public:
+             return;
+         }
+ 
++        // prova: una riga per chiamata di bozza, con la posizione di partenza e gli id del blocco (vedi LLAMA_DFLASH_LAYER_DUMP)
++        if (const char * ldump = getenv("LLAMA_DFLASH_LAYER_DUMP")) {
++            if (FILE * fi = fopen((std::string(ldump) + "_ids.txt").c_str(), "a")) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (i_block_beg[seq_id] < 0) continue;
++                    fprintf(fi, "seq %d pos0 %d n %d ids", (int) seq_id, (int) dparams[seq_id].pos0, (int) n_block[seq_id]);
++                    for (int32_t i = 0; i < n_block[seq_id]; ++i) {
++                        fprintf(fi, " %d", (int) batch.tokens[i_block_beg[seq_id] + i].id);
++                    }
++                    fprintf(fi, "\n");
++                }
++                fclose(fi);
++            }
++        }
++
+         // decode all sequence's noise block in a single batch
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+         if (ret != 0) {
+@@ -1694,6 +1724,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         }
+ 
+         // decode all sequence's noise block in a single batch
++        if (const char * ldump = getenv("LLAMA_DFLASH_LAYER_DUMP")) {
++            if (FILE * fi = fopen((std::string(ldump) + "_ids.txt").c_str(), "a")) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (i_block_beg[seq_id] < 0) continue;
++                    fprintf(fi, "seq %d pos0 %d n %d ids", (int) seq_id, (int) dparams[seq_id].pos0, (int) n_block[seq_id]);
++                    for (int32_t i = 0; i < n_block[seq_id]; ++i) {
++                        fprintf(fi, " %d", (int) batch.tokens[i_block_beg[seq_id] + i].id);
++                    }
++                    fprintf(fi, "\n");
++                }
++                fclose(fi);
++            }
++        }
++
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+         if (ret != 0) {
+             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+diff --git a/conversion/qwen.py b/conversion/qwen.py
+index 02e4cb3ed..119f804c5 100644
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -924,7 +924,8 @@ class DFlashModel(Qwen3Model):
+         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+         target_cls = get_model_class(target_arch)
+ 
+-        if target_cls is not type(self):
++        # Qwen4 (qwen4exp): its set_vocab calls super() on the target class, which fails for a drafter; the drafter shares the target vocabulary, so use the default path
++        if target_cls is not type(self) and target_arch != "Qwen4MoeForConditionalGeneration":
+             if target_arch == "NemotronHForCausalLM":
+                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436..524896aa4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -16,6 +16,9 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cctype>
++#include <cstdlib>
++#include <vector>
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+@@ -160,6 +163,44 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++
++// prova: copia su file le uscite di ogni strato del drafter DFlash.
++// record: int32 call, int32 nome_len, nome, int32 il, int64 ne[4], int32 tipo, int64 nbytes, byte dati.
++// una chiamata di bozza inizia con il tensore "inp_noise_embd".
++static bool dflash_layer_dump_cb(struct ggml_tensor * t, bool ask, void * /*ud*/) {
++    static int call = -1;
++    static const char * want[] = { "inp_noise_embd", "fc_out", "noise_norm", "attn_conv_in", "Qcur", "Kcur", "Vcur",
++        "attn_out_scaled", "attn_conv_out", "attn_post_norm", "ffn_inp", "ffn_norm", "ffn_conv_in", "ffn_out",
++        "ffn_conv_out", "ffn_post_norm", "l_out", "result_norm", "result_output", "Kcur_injected", "Vcur_injected", nullptr };
++    std::string name = t->name;
++    std::string base = name;
++    int il = -1;
++    size_t dash = name.rfind('-');
++    if (dash != std::string::npos && dash + 1 < name.size() && isdigit((unsigned char) name[dash + 1])) {
++        base = name.substr(0, dash);
++        il = atoi(name.c_str() + dash + 1);
++    }
++    bool hit = false;
++    for (int i = 0; want[i]; ++i) if (base == want[i]) { hit = true; break; }
++    if (ask) return hit;
++    if (!hit) return true;
++    if (base == "inp_noise_embd") ++call;
++    const char * prefix = getenv("LLAMA_DFLASH_LAYER_DUMP");
++    std::string path = std::string(prefix) + "_layers.bin";
++    FILE * fd = fopen(path.c_str(), "ab");
++    if (!fd) return true;
++    const int32_t c32 = call, nl = (int32_t) name.size(), il32 = il, ty = (int32_t) t->type;
++    const int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
++    const int64_t nb = (int64_t) ggml_nbytes(t);
++    std::vector<uint8_t> buf((size_t) nb);
++    ggml_backend_tensor_get(t, buf.data(), 0, (size_t) nb);
++    fwrite(&c32, 4, 1, fd); fwrite(&nl, 4, 1, fd); fwrite(name.data(), 1, name.size(), fd);
++    fwrite(&il32, 4, 1, fd); fwrite(ne, 8, 4, fd); fwrite(&ty, 4, 1, fd); fwrite(&nb, 8, 1, fd);
++    fwrite(buf.data(), 1, buf.size(), fd);
++    fclose(fd);
++    return true;
++}
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -231,6 +272,10 @@ llama_context::llama_context(
+ 
+     cparams.cb_eval           = params.cb_eval;
+     cparams.cb_eval_user_data = params.cb_eval_user_data;
++    // prova: LLAMA_DFLASH_LAYER_DUMP=<prefisso> registra le uscite per strato del drafter DFlash (vedi dflash_layer_dump_cb)
++    if (model.arch == LLM_ARCH_DFLASH && getenv("LLAMA_DFLASH_LAYER_DUMP") && !cparams.cb_eval) {
++        cparams.cb_eval = dflash_layer_dump_cb;
++    }
+ 
+     cparams.ctx_other = nullptr;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78acb..cb386b9b1 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,7 +505,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        // Prova (LLAMA_DFLASH_TAP=mix): il drafter DFlash2 vuole le righe "mixed" della lettura hyper-connection, non la media dei flussi
++        static const bool tap_mix  = getenv("LLAMA_DFLASH_TAP") && std::string(getenv("LLAMA_DFLASH_TAP")) == "mix";
++        // "next": la feature del livello L e' l'ingresso "mixed" del livello L+1 (il drafter la usa come blocco d'ingresso del livello successivo)
++        static const bool tap_next = getenv("LLAMA_DFLASH_TAP") && std::string(getenv("LLAMA_DFLASH_TAP")) == "next";
++        static const bool tap_prev = getenv("LLAMA_DFLASH_TAP") && std::string(getenv("LLAMA_DFLASH_TAP")) == "prev";
++        if (!tap_mix && !tap_next && !tap_prev && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -522,6 +527,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_attn_inject,
+                 model.layers[il].hc_attn_down_inject,
+                 il);
++        if (tap_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = attn_mix.cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++        if (tap_next && il >= 1 && (size_t) (il - 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il - 1]) {
++            res->t_layer_inp[il - 1] = attn_mix.cur;
++            cb(res->t_layer_inp[il - 1], "layer_inp", il - 1);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il - 1]);
++        }
++        if (tap_prev && (size_t) (il + 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il + 1]) {
++            res->t_layer_inp[il + 1] = attn_mix.cur;
++            cb(res->t_layer_inp[il + 1], "layer_inp", il + 1);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il + 1]);
++        }
+         ggml_tensor * cur = attn_mix.cur;
+ 
+         ggml_build_forward_expand(gf, cur);
+@@ -677,7 +697,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Prova (LLAMA_MTP_HEAD_K): il drafter calcola solo le prime K righe della testa (i token piu' frequenti del vocabolario);
++    // le altre righe valgono -1e9, cosi' il campionatore resta invariato. La verifica usa sempre la testa completa.
++    {
++        const char * env_k = getenv("LLAMA_MTP_HEAD_K");
++        const int64_t k = env_k ? atoll(env_k) : 0;
++        if (k > 0 && k < model.output->ne[1]) {
++            ggml_tensor * w = ggml_view_2d(ctx0, model.output, n_embd, k, model.output->nb[1], 0);
++            cur = ggml_mul_mat(ctx0, w, cur);
++            ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1] - k, cur->ne[1]), -1e9f);
++            cur = ggml_concat(ctx0, cur, pad, 0);
++        } else {
++            cur = build_lora_mm(model.output, cur);
++        }
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
