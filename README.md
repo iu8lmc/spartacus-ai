@@ -8,17 +8,22 @@ strumenti che usiamo per misurarlo. Non commerciale.
   46–50 token/s.
 - Con il motore `strata-poly` di [PolyStrata](https://github.com/simplexai-labs/PolyStrata) (MIT), il UD-Q3_K_XL e le
   opzioni trovate dalla ricerca automatica (`--tail-skip 3 --defer-rank 4 --window 6 --lock-experts --vram-pool`):
-  **85,8 token/s di media, sei giri su sei sopra 80** (da 83,9 a 88,6). `--tail-skip` salta alcuni esperti e cambia un
-  poco le risposte: KL 0,062–0,071, al limite di 0,07 che ci siamo dati, contro 0,040 senza opzioni. Senza opzioni che
-  cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è quindi raggiunto in ogni giro, ma solo con
-  un'opzione che costa qualità, e su una singola domanda si scende fino a 77,2.
-- Contesto: fino a 1.048.576 token con BasinKV di PolyStrata (KV in RAM), circa 71 token/s sulle domande brevi; lettura
-  di un prompt da 200 mila token in 6 minuti, con la risposta giusta a una domanda su un dettaglio nascosto nel testo.
-  La chat usa il contesto lungo solo quando serve (vedi `docs/RESULTS.md`).
+  **86,0 token/s di media, dodici giri su dodici sopra 80** (da 82,3 a 90,6, con due profili degli esperti diversi).
+  `--tail-skip` salta alcuni esperti e cambia un poco le risposte: KL 0,062–0,071, al limite di 0,07 che ci siamo
+  dati, contro 0,040 senza opzioni. Senza opzioni che cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è
+  quindi raggiunto in ogni giro, ma solo con un'opzione che costa qualità; su una singola domanda si scende fino a 69,2.
+  Attraverso la chat, risposte da 200 token: 72–78 token/s.
+- Contesto: fino a 1.048.576 token con BasinKV di PolyStrata (KV in RAM), circa 71 token/s sulle domande brevi. Prova
+  della parola nascosta in un testo lungo, risposta giusta a 30 mila, 200 mila e 1.033.280 token; leggere il milione
+  in una volta richiede 2 ore. La chat usa il contesto lungo solo quando serve (vedi `docs/RESULTS.md`).
 - Il drafter DFlash2 è integrato ma **non migliora** la velocità (vedi `docs/RESULTS.md`).
 - Auto-regolazione: `tools/spartacus_tune.py` (llama.cpp) e `tools/spartacus_autopoly.py` (strata-poly) provano da
-  soli le impostazioni, misurano velocità e qualità e tengono la migliore. Un sistema che riscrive il proprio codice
-  **non esiste**: gli strumenti scelgono le impostazioni, non modificano il motore.
+  soli le impostazioni, misurano velocità e qualità e tengono la migliore.
+- Auto-miglioramento del codice, in piccolo: con `tools/spartacus_evolve.py` il modello locale riscrive una funzione
+  del motore, la politica che sceglie quali esperti tenere nella scheda. Il codice viene controllato, eseguito a parte
+  e misurato, e resta solo se è più veloce. Prima prova (3 cicli, 8 candidati misurati): la politica tenuta dà 72,3
+  contro 70,2 token/s nella configurazione senza perdita (tre giri a turno, differenza non ancora sicura) e nessun
+  guadagno in quella veloce. Il resto del motore non si riscrive da solo.
 - Dove va il tempo con llama.cpp (vedi `docs/RESULTS.md`): circa 72 miss di cache per token a circa 0,04–0,06 ms
   l'uno (3–4 ms su 24), il resto è costo fisso; la scheda è ferma circa il 40% del tempo ad aspettare il processore.
 
@@ -35,6 +40,11 @@ strumenti che usiamo per misurarlo. Non commerciale.
   segnala il rischio di travaso della memoria video e salva la configurazione migliore.
 - `tools/spartacus_autopoly.py`: la stessa idea per `strata-poly`: costruisce il profilo degli esperti su domande
   separate, misura velocità e qualità (KL contro un riferimento) e cambia un'opzione alla volta.
+- `tools/spartacus_evolve.py`: il ciclo di auto-miglioramento. Il modello, attraverso un server compatibile OpenAI,
+  scrive nuove versioni di `policy(counts, per_prompt)`; ogni versione passa un controllo della sintassi (una sola
+  funzione, nessun import, solo nomi e funzioni di una lista bianca), gira in un Python separato con un limite di tempo
+  e viene misurata con `strata-poly` su domande diverse da quelle da cui impara. Tutti i tentativi finiscono in
+  `evolve.jsonl`.
 - `tools/pregate_analizza.py`, `tools/pregate_calibra.py`: la prova del pre-gating (prevedere gli esperti prima del
   router) sui dati di `LLAMA_PREGATE_DUMP`.
 - `web/`: la chat locale con internet (ricerca e lettura di pagine) e accesso al PC (file e comandi PowerShell, con

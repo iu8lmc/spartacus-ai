@@ -258,8 +258,12 @@ fondo, server OpenAI di PolyStrata, BasinKV `int8` + `quest`):
 |---|---|---|---|
 | 30.432 | 21,2 s | 1.436 token/s | giusta |
 | 202.761 | 355,2 s | 571 token/s | giusta |
+| 1.033.280 | 7.230 s (2 ore) | 143 token/s | giusta |
 
-La lettura rallenta con la lunghezza perché ogni pezzo del prompt rilegge dalla RAM tutta la storia già letta.
+La lettura rallenta con la lunghezza perché ogni pezzo del prompt rilegge dalla RAM tutta la storia già letta: da
+202.761 a 1.033.280 token il prompt è 5,1 volte più lungo e la lettura dura 20,4 volte di più. Il milione di token funziona, ma leggerlo tutto in una volta
+richiede due ore; in una conversazione che cresce poco alla volta si rilegge solo la parte nuova. Durante la lettura
+del milione: RAM usata 66,7 GiB su 127,9.
 
 ## La chat sul motore veloce
 
@@ -274,6 +278,43 @@ Ora la chat usa due configurazioni nello stesso server, una caricata alla volta 
 Il proxy (`--veloce`, `--lungo`) manda ogni richiesta al veloce e la passa al lungo quando non ci sta: per una stima
 dalla lunghezza, oppure quando il veloce risponde che il prompt supera il contesto. A `/props` dichiara il contesto
 lungo, così la pagina accorcia le conversazioni solo oltre il milione di token.
+
+Prova sul motore vero, attraverso la porta della chat: una domanda breve va al veloce; la domanda da 30.432 token
+passa al lungo, con la risposta giusta dopo 31,5 s (circa 10 s di cambio di motore più la lettura); la domanda breve
+successiva torna al veloce, primo pezzo dopo 10,2 s. Risposte da 200 token sul veloce, stessa domanda tre volte: 78,2 /
+76,2 / 72,4 token/s, cioè meno dei giri misurati con `strata-poly` da solo (83,9–88,6): la differenza non è spiegata.
+
+## Auto-miglioramento: il modello riscrive la politica degli esperti (`tools/spartacus_evolve.py`, 8 dicembre 2026)
+
+Il modello della chat (Qwen4 Q3_K_XL sul motore veloce) riceve la politica attuale, i risultati dei tentativi
+precedenti e la forma dei dati, e scrive nuove versioni della funzione che sceglie quali esperti stanno nella scheda.
+Misura sotto `--window 6 --lock-experts --vram-pool` (senza perdita): una risposta di riscaldamento, poi le 4 domande di
+prova, diverse dalle 8 da cui si contano gli esperti. Una versione resta se batte di almeno 1 token/s la politica
+attuale misurata nello stesso ciclo.
+
+| Ciclo | politica attuale | candidati misurati (token/s) | tenuto |
+|---|---|---|---|
+| 1 | 72,4 | 73,0 / 72,3 | no |
+| 2 | 70,7 | 76,2 / 71,9 | sì, 76,2 |
+| 3 | 72,2 | 74,5 / 75,0 / 75,0 / 75,0 | sì, 75,0 |
+
+Su 12 candidati chiesti, 4 sono stati rifiutati dal controllo prima di girare: usavano `_` come nome di variabile, che
+la prima versione del controllo vietava insieme ai nomi pericolosi come `__class__`. Ora `_` da solo è ammesso. Il
+vincitore del ciclo 2 (76,2) misurato di nuovo nel ciclo 3 dà 72,2: una parte del suo vantaggio era rumore.
+
+Conferma a turno, tre giri, la politica di partenza (i conteggi così come sono) contro quella tenuta:
+
+| Configurazione | politica | giri (token/s) | media |
+|---|---|---|---|
+| senza perdita | di partenza | 68,8 / 68,2 / 73,5 | 70,2 |
+| senza perdita | tenuta | 71,4 / 72,3 / 73,3 | 72,3 |
+| veloce (`--tail-skip 3 --defer-rank 4`) | di partenza | 90,6 / 84,8 / 84,1 | 86,5 |
+| veloce (`--tail-skip 3 --defer-rank 4`) | tenuta | 89,5 / 82,3 / 86,5 | 86,1 |
+
+Senza perdita la politica tenuta vince due giri su tre, +2,1 token/s di media: le differenze per giro sono +2,5,
++4,1 e −0,2, troppo variabili con tre giri per dire che il guadagno è sicuro. Nella configurazione veloce non c'è
+guadagno. La chat continua quindi a usare il profilo di prima. La configurazione veloce resta sopra 80 in tutti e
+sei questi giri (da 82,3 a 90,6).
 
 ## Pre-gating, la prova "Costas" (8 dicembre 2026) - scartata
 
