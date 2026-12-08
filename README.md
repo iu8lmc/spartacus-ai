@@ -22,10 +22,10 @@ strumenti che usiamo per misurarlo. Non commerciale.
   attivo solo con variabili d'ambiente: nessuna modifica attiva di default.
 - `tools/spartacus_tune.py`: autoregolazione. Esempio:
   `python tools/spartacus_tune.py --bin <llama-server> --model <modello.gguf> --grid "cache=2500,3000;share=0.95;threads=12;mtp=0,1"`.
-- `web/`: la chat locale con internet (ricerca e lettura di pagine) e accesso al PC (file e comandi PowerShell, con
-  conferma per scritture e comandi). Vedi `web/README.md`.
   Per ogni configurazione avvia il server, fa un giro di riscaldamento, misura token/s e occupazione della scheda,
   segnala il rischio di travaso della memoria video e salva la configurazione migliore.
+- `web/`: la chat locale con internet (ricerca e lettura di pagine) e accesso al PC (file e comandi PowerShell, con
+  conferma per scritture e comandi). Vedi `web/README.md`.
 - `tools/ref_forward.py`: forward PyTorch del drafter DFlash2 (CPU), usato come riferimento.
 - `tools/compare_layers.py`: confronto strato per strato tra il forward e il motore.
 - `tools/align_test.py`: test di allineamento tra feature e token.
