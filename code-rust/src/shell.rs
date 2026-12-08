@@ -328,6 +328,12 @@ pub fn run(o: Opzioni) {
                     esito.testo.push_str("\n\nTest dopo la modifica:\n");
                     esito.testo.push_str(&t_esito.testo);
                 }
+                // hook: un comando scelto nel file di configurazione ("hook_dopo_modifica"), eseguito dopo ogni scrittura riuscita
+                if let (true, Some(h)) = (scritto, config["hook_dopo_modifica"].as_str()) {
+                    let h_esito = comando(h, o.si);
+                    esito.testo.push_str("\n\nHook dopo la modifica:\n");
+                    esito.testo.push_str(&h_esito.testo);
+                }
                 storia.push(json!({"role": "tool", "tool_call_id": c.id.clone(),
                                    "content": tronca(&esito.testo, MAX_RISULTATO)}));
             }
