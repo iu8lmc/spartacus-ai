@@ -54,8 +54,27 @@ fn errore(msg: String) -> Esito {
 }
 
 /// Nome, descrizione e schema di ogni strumento. Lo stesso elenco serve ai due motori.
+/// Gli strumenti che un sotto-agente di sola lettura può usare: niente scritture, comandi, git o altri agenti.
+const STRUMENTI_LETTURA: [&str; 3] = ["list_dir", "read_file", "search"];
+
+/// Vero mentre gira un sotto-agente: limita gli strumenti a quelli di sola lettura.
+static SOLO_LETTURA: AtomicBool = AtomicBool::new(false);
+
 fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
+    let solo = SOLO_LETTURA.load(Ordering::Relaxed);
+    definizioni_tutte()
+        .into_iter()
+        .filter(|(n, _, _)| !solo || STRUMENTI_LETTURA.contains(n))
+        .collect()
+}
+
+fn definizioni_tutte() -> Vec<(&'static str, &'static str, Value)> {
     vec![
+        (
+            "agente",
+            "Affida a un sotto-agente di sola lettura una ricerca ampia (cercare in molti file, capire un'area del progetto). Il sotto-agente legge e cerca per conto tuo e ti restituisce solo la conclusione, senza riempire il contesto. Usalo per domande che richiederebbero molte letture.",
+            json!({"type": "object", "properties": {"compito": {"type": "string", "description": "la domanda precisa a cui il sotto-agente deve rispondere"}}, "required": ["compito"]}),
+        ),
         (
             "ricorda",
             "Salva un fatto utile da ricordare nelle sessioni future: preferenze dell'utente, decisioni prese, percorsi importanti del progetto. Serve la conferma dell'utente.",
@@ -746,7 +765,14 @@ fn tronca(t: &str, max: usize) -> String {
 
 fn esegui(c: &Chiamata, si: bool) -> Esito {
     let arg = |k: &str| c.argomenti[k].as_str().unwrap_or("").to_string();
+    if SOLO_LETTURA.load(Ordering::Relaxed) && !STRUMENTI_LETTURA.contains(&c.nome.as_str()) {
+        return errore(format!(
+            "«{}» non è disponibile per il sotto-agente di sola lettura",
+            c.nome
+        ));
+    }
     match c.nome.as_str() {
+        "agente" => agente(&arg("compito"), si),
         "list_dir" => lista(&arg("path")),
         "read_file" => {
             let num = |k: &str, d: usize| c.argomenti[k].as_u64().map(|n| n as usize).unwrap_or(d);
@@ -1431,6 +1457,58 @@ fn git_tool(azione: &str, percorso: &str, messaggio: &str, si: bool) -> Esito {
     Esito {
         riga: format!("git {} (uscita {codice})", args[0]),
         testo: format!("uscita {codice}\n{}", tronca(&testo, 4_000)),
+    }
+}
+
+/// Sotto-agente di sola lettura: una conversazione separata, con il motore locale e al massimo 8 passi.
+/// Torna al chiamante solo la conclusione, così le letture non riempiono il contesto principale.
+fn agente(compito: &str, si: bool) -> Esito {
+    if compito.trim().is_empty() {
+        return errore("agente: serve un compito".into());
+    }
+    let o = Opzioni {
+        motore: "spartacuscode".into(),
+        modello: String::new(),
+        locale_url: crate::LOCALE_URL.into(),
+        si,
+    };
+    let mut storia = vec![
+        json!({"role": "system", "content": "Sei un sotto-agente di sola lettura. Usa gli strumenti per cercare e leggere quanto serve, poi rispondi alla domanda con una conclusione breve e precisa, citando i file. Non puoi modificare nulla."}),
+        json!({"role": "user", "content": format!("{compito}\n\nNon rispondere a memoria: prima usa gli strumenti (list_dir, read_file, search) per leggere i file che servono, poi rispondi citando i percorsi.")}),
+    ];
+    SOLO_LETTURA.store(true, Ordering::Relaxed);
+    let mut passi = 0usize;
+    let mut zitto = |_: &str| {};
+    let esito: Result<String, String> = loop {
+        if passi >= 8 {
+            break Ok(format!(
+                "(sotto-agente fermato dopo {passi} passi, senza una conclusione)"
+            ));
+        }
+        passi += 1;
+        let turno = match chiedi_locale(&o, &storia, &mut zitto) {
+            Ok(t) => t,
+            Err(e) => break Err(e),
+        };
+        let testo = turno.testo.trim().to_string();
+        let senza_strumenti = turno.chiamate.is_empty();
+        storia.push(assistente(&turno));
+        if senza_strumenti {
+            break Ok(testo);
+        }
+        for c in &turno.chiamate {
+            let e = esegui(c, si);
+            storia.push(json!({"role": "tool", "tool_call_id": c.id.clone(),
+                               "content": tronca(&e.testo, MAX_RISULTATO)}));
+        }
+    };
+    SOLO_LETTURA.store(false, Ordering::Relaxed);
+    match esito {
+        Ok(t) => Esito {
+            riga: format!("sotto-agente: {passi} passi"),
+            testo: t,
+        },
+        Err(e) => errore(format!("sotto-agente: {e}")),
     }
 }
 
