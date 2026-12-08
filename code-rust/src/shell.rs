@@ -161,6 +161,19 @@ pub fn run(o: Opzioni) {
                 println!("Conversazione azzerata.");
                 continue;
             }
+            "/piano" => {
+                let attiva = !MODALITA_PIANO.load(Ordering::Relaxed);
+                MODALITA_PIANO.store(attiva, Ordering::Relaxed);
+                println!(
+                    "{}",
+                    if attiva {
+                        "Modalità piano attiva: il modello legge e propone, ma non scrive né esegue comandi. /piano per tornare."
+                    } else {
+                        "Modalità piano disattivata."
+                    }
+                );
+                continue;
+            }
             "/permessi" => {
                 mostra_permessi(false);
                 continue;
@@ -899,7 +912,9 @@ fn mostra_diff(vecchio: &str, nuovo: &str) {
             break;
         }
         let r = op.value();
-        print!("{segno}{r}");
+        // verde per le aggiunte, rosso per le rimozioni (sequenze ANSI, lette dai terminali Windows recenti)
+        let colore = if segno == "+" { "\x1b[32m" } else { "\x1b[31m" };
+        print!("{colore}{segno}{r}\x1b[0m");
         if !r.ends_with('\n') {
             println!();
         }
@@ -1088,6 +1103,11 @@ fn rileva_test() -> Option<String> {
 /// Le istruzioni complete: quelle fisse, SPARTACUS.md del progetto e la memoria personale.
 fn costruisci_sistema() -> String {
     let mut s = SISTEMA.to_string();
+    // istruzioni globali dell'utente, poi quelle del progetto: entrambe restano nel contesto
+    if let Ok(globale) = fs::read_to_string(cartella_dati().join("SPARTACUS.md")) {
+        s.push_str("\n\nIstruzioni globali dell'utente (SPARTACUS.md nei dati):\n");
+        s.push_str(&tronca(&globale, 10_000));
+    }
     if let Ok(memo) = fs::read_to_string("SPARTACUS.md") {
         s.push_str("\n\nIstruzioni del progetto (SPARTACUS.md):\n");
         s.push_str(&tronca(&memo, 20_000));
@@ -1338,7 +1358,14 @@ fn ha_concatenazioni(cmd: &str) -> bool {
         || cmd.contains("$(")
 }
 
+/// Modalità piano: il modello può leggere e proporre, ma nessuna scrittura o comando parte.
+static MODALITA_PIANO: AtomicBool = AtomicBool::new(false);
+
 fn autorizza_comando(cmd: &str, si: bool) -> bool {
+    if MODALITA_PIANO.load(Ordering::Relaxed) {
+        println!("(modalità piano: il comando non viene eseguito)");
+        return false;
+    }
     if si {
         return true;
     }
@@ -1378,6 +1405,10 @@ fn autorizza_comando(cmd: &str, si: bool) -> bool {
 }
 
 fn autorizza_scrittura(p: &str, si: bool, domanda: &str) -> bool {
+    if MODALITA_PIANO.load(Ordering::Relaxed) {
+        println!("(modalità piano: la scrittura non viene eseguita)");
+        return false;
+    }
     if si {
         return true;
     }
