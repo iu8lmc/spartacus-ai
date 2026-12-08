@@ -284,8 +284,34 @@ pub fn run(o: Opzioni) {
             if !con_strumenti {
                 break;
             }
-            for c in &turno.chiamate {
-                let mut esito = esegui(c, o.si);
+            // le letture indipendenti (elenco, lettura, ricerca, git in sola lettura) partono insieme;
+            // scritture e comandi restano in ordine, perché chiedono conferma
+            let pre: Vec<Option<Esito>> = std::thread::scope(|s| {
+                let hs: Vec<Option<_>> = turno
+                    .chiamate
+                    .iter()
+                    .map(|c| {
+                        let in_parallelo =
+                            matches!(c.nome.as_str(), "list_dir" | "read_file" | "search")
+                                || (c.nome == "git"
+                                    && matches!(
+                                        c.argomenti["azione"].as_str(),
+                                        Some("status" | "diff" | "log")
+                                    ));
+                        in_parallelo.then(|| s.spawn(move || esegui(c, o.si)))
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|h| {
+                        h.map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| errore("lettura interrotta".into()))
+                        })
+                    })
+                    .collect()
+            });
+            for (c, gia_letto) in turno.chiamate.iter().zip(pre) {
+                let mut esito = gia_letto.unwrap_or_else(|| esegui(c, o.si));
                 println!("  · {}", esito.riga);
                 // dopo una scrittura riuscita il modello vede subito se i test passano, e può correggere
                 let scritto =
@@ -1155,9 +1181,19 @@ fn costruisci_sistema() -> String {
         s.push_str("\n\nIstruzioni globali dell'utente (SPARTACUS.md nei dati):\n");
         s.push_str(&tronca(&globale, 10_000));
     }
-    if let Ok(memo) = fs::read_to_string("SPARTACUS.md") {
-        s.push_str("\n\nIstruzioni del progetto (SPARTACUS.md):\n");
-        s.push_str(&tronca(&memo, 20_000));
+    // SPARTACUS.md di ogni cartella che porta alla cartella di lavoro, dalla più alta alla più vicina
+    let mut percorsi: Vec<std::path::PathBuf> = std::env::current_dir()
+        .unwrap_or_default()
+        .ancestors()
+        .map(|a| a.join("SPARTACUS.md"))
+        .filter(|p| p.is_file())
+        .collect();
+    percorsi.reverse();
+    for p in percorsi {
+        if let Ok(memo) = fs::read_to_string(&p) {
+            s.push_str(&format!("\n\nIstruzioni del progetto ({}):\n", p.display()));
+            s.push_str(&tronca(&memo, 20_000));
+        }
     }
     if let Ok(mem) = fs::read_to_string(cartella_dati().join("memoria.md")) {
         if !mem.trim().is_empty() {
