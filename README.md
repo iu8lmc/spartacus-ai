@@ -12,7 +12,9 @@ strumenti che usiamo per misurarlo. Non commerciale.
   `--tail-skip` salta alcuni esperti e cambia un poco le risposte: KL 0,062–0,071, al limite di 0,07 che ci siamo
   dati, contro 0,040 senza opzioni. Senza opzioni che cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è
   quindi raggiunto in ogni giro, ma solo con un'opzione che costa qualità; su una singola domanda si scende fino a 69,2.
-  Attraverso la chat, risposte da 200 token: 72–78 token/s.
+  Nella chat, su domande italiane da 200 token, con un profilo degli esperti costruito su domande italiane e
+  `--window 4`: **82,8 token/s di media**, quattro giri su sei sopra 80 (da 79,0 a 86,4), stessa qualità di prima
+  (KL 0,068 contro 0,072).
 - Contesto: fino a 1.048.576 token con BasinKV di PolyStrata (KV in RAM), circa 71 token/s sulle domande brevi. Prova
   della parola nascosta in un testo lungo, risposta giusta a 30 mila, 200 mila e 1.033.280 token; leggere il milione
   in una volta richiede 2 ore. La chat usa il contesto lungo solo quando serve (vedi `docs/RESULTS.md`).

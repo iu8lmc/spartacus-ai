@@ -302,10 +302,24 @@ turno):
 | profilo italiano, `--window 8` | 81,5 / 83,6 / 81,7 | 82,3 |
 | profilo italiano, `--window 4` | 84,1 / 83,8 / 84,8 | **84,2** |
 
-Con il profilo italiano e `--window 4` tutte le 12 risposte stanno sopra 80 (da 80,3 a 87,0). La qualità di questa
-variante **non è ancora misurata**: la finestra conta anche per `--tail-skip`, che toglie un esperto quando tutti i
-token della finestra lo mettono dal quarto posto in giù, e con una finestra più corta questo succede più spesso.
-La chat resta quindi con `--window 6` finché la KL non è misurata.
+Con il profilo italiano e `--window 4` tutte le 12 risposte stanno sopra 80 (da 80,3 a 87,0). La finestra conta
+anche per `--tail-skip`, che toglie un esperto quando tutti i token della finestra lo mettono dal quarto posto in
+giù, quindi la qualità va misurata. Risposte forzate sul riferimento Q4 (le 4 domande inglesi, 600 passi), due
+ripetizioni con il profilo copiato da capo:
+
+| Configurazione | KL | stesso token |
+|---|---|---|
+| chat com'era (`--window 6`, profilo della chat) | 0,0691 / 0,0741 (media 0,072) | 91,7% / 91,2% |
+| profilo italiano, `--window 6` | 0,0659 / 0,0638 (media 0,065) | 93,0% / 92,7% |
+| profilo italiano, `--window 4` | 0,0673 / 0,0690 (media 0,068) | 92,7% / 92,3% |
+
+La variante con finestra 4 non perde qualità rispetto alla chat di prima; il profilo italiano la migliora un poco
+(più esperti utili nella scheda, quindi meno esperti saltati). La differenza tra le righe è dello stesso ordine della
+variazione tra due ripetizioni. La chat ora usa il profilo italiano e `--window 4` (`strata-spartacus-veloce.json`).
+
+Chat accesa dopo il cambio, stesse 4 domande italiane, due serie di tre giri: 79,0 / 82,7 / 85,0 e 79,9 / 84,0 /
+86,4 token/s, **media 82,8** (496,96 / 6), quattro giri su sei sopra 80; risposte singole da 69,3 a 93,1, 18 su 24
+sopra 80. Prima del cambio: 79,3 (80,6 / 79,0 / 78,4).
 
 ## Auto-miglioramento: il modello riscrive la politica degli esperti (`tools/spartacus_evolve.py`, 8 dicembre 2026)
 
