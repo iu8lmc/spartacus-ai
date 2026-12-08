@@ -1,0 +1,8 @@
+README.md
+pyproject.toml
+spartacus_code.py
+spartacus_code.egg-info/PKG-INFO
+spartacus_code.egg-info/SOURCES.txt
+spartacus_code.egg-info/dependency_links.txt
+spartacus_code.egg-info/entry_points.txt
+spartacus_code.egg-info/top_level.txt

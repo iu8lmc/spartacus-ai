@@ -149,3 +149,8 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def cli() -> None:
+    """Punto d'ingresso del comando installato (spartacus-code)."""
+    sys.exit(main())

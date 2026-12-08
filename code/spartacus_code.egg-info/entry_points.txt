@@ -1,0 +1,2 @@
+[console_scripts]
+spartacus-code = spartacus_code:cli

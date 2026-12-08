@@ -2,6 +2,18 @@
 
 Riga di comando per far migliorare un file a un modello, con la modifica mostrata prima di essere scritta.
 
+## Installazione da riga di comando
+
+```powershell
+cd E:\ssdram\spartacus\code
+python -m pip wheel . --no-deps -w dist          # costruisce dist\spartacus_code-0.1.0-py3-none-any.whl
+.\instala.ps1 -Sorgente .\dist\spartacus_code-0.1.0-py3-none-any.whl
+```
+
+`instala.ps1` crea un ambiente Python in `%LOCALAPPDATA%\spartacus-code` e vi installa il comando `spartacus-code`.
+Accetta anche un indirizzo https (per una release pubblicata), che scarica il file prima di installarlo. Non tocca il PATH:
+per usare il comando da qualunque cartella, aggiungi a mano la cartella `Scripts` indicata a fine installazione.
+
 ## Uso (PowerShell)
 
 ```powershell
