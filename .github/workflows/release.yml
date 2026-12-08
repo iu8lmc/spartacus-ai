@@ -63,9 +63,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd file
-          sha256sum spartacus-code-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" --title "Spartacus Code ${GITHUB_REF_NAME}" \
+          (cd file && sha256sum spartacus-code-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+            --title "Spartacus Code ${GITHUB_REF_NAME}" \
             --notes "Spartacus Code: riga di comando con shell interattiva. Scarica il file del tuo sistema, rendilo eseguibile (Linux/macOS: chmod +x) e verifica il checksum in SHA256SUMS.txt. Il motore locale richiede la chat di Spartacus su 127.0.0.1:8090; il motore Claude richiede la variabile ANTHROPIC_API_KEY." \
-            spartacus-code-* SHA256SUMS.txt
+            file/spartacus-code-* file/SHA256SUMS.txt
