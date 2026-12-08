@@ -72,6 +72,11 @@ fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
             json!({"type": "object", "properties": {"path": {"type": "string", "description": "es. \".\" o \"src\""}}, "required": ["path"]}),
         ),
         (
+            "git",
+            "Lavora con il repository Git della cartella di lavoro. azione: status, diff (percorso opzionale), log (ultimi 15 commit), add (percorso, o tutto se vuoto), commit (richiede messaggio). status, diff e log non cambiano nulla; add e commit chiedono conferma all'utente.",
+            json!({"type": "object", "properties": {"azione": {"type": "string", "description": "status | diff | log | add | commit"}, "percorso": {"type": "string"}, "messaggio": {"type": "string", "description": "messaggio del commit"}}, "required": ["azione"]}),
+        ),
+        (
             "read_file",
             "Legge un file di testo, a pagine di circa 4.500 caratteri, con i numeri di riga. Per i file lunghi usa da (prima riga, dal numero 1) e righe (quante righe). Se la risposta dice che il file continua, chiama di nuovo con da = ultima riga mostrata + 1.",
             json!({"type": "object", "properties": {"path": {"type": "string"}, "da": {"type": "integer", "description": "prima riga da leggere, dal numero 1"}, "righe": {"type": "integer", "description": "quante righe al massimo; 0 o assente = fino al limite della pagina"}}, "required": ["path"]}),
@@ -115,22 +120,35 @@ pub fn run(o: Opzioni) {
         storia.extend(prec);
     }
     banner(&motore, o.si);
+    // riga di comando con frecce, modifica e cronologia salvata nei dati dell'utente
+    let mut editor = match rustyline::DefaultEditor::new() {
+        Ok(e) => e,
+        Err(e) => {
+            println!("Impossibile aprire la riga di comando: {e}");
+            return;
+        }
+    };
+    let _ = fs::create_dir_all(cartella_dati());
+    let cronologia = cartella_dati().join("cronologia.txt");
+    let _ = editor.load_history(&cronologia);
     loop {
         salva_sessione(&sessione, &storia);
-        print!("\n{} > ", etichetta(&motore));
-        io::stdout().flush().ok();
-        let mut riga = String::new();
-        match io::stdin().read_line(&mut riga) {
-            Ok(0) | Err(_) => {
+        let letta = editor.readline(&format!("\n{} > ", etichetta(&motore)));
+        let riga = match letta {
+            Ok(r) => r,
+            // Ctrl+C annulla la riga e torna al prompt
+            Err(rustyline::error::ReadlineError::Interrupted) => continue,
+            Err(_) => {
                 println!();
                 break;
             }
-            Ok(_) => {}
-        }
+        };
         let riga = riga.trim().to_string();
         if riga.is_empty() {
             continue;
         }
+        let _ = editor.add_history_entry(riga.as_str());
+        let _ = editor.save_history(&cronologia);
         match riga.as_str() {
             "/esci" => break,
             "/aiuto" => {
@@ -643,6 +661,7 @@ fn esegui(c: &Chiamata, si: bool) -> Esito {
         ),
         "write_file" => scrivi(&arg("path"), &arg("content"), si),
         "ricorda" => ricorda(&arg("testo"), si),
+        "git" => git_tool(&arg("azione"), &arg("percorso"), &arg("messaggio"), si),
         "edit_file" => modifica(&arg("path"), &arg("old_text"), &arg("new_text"), si),
         "run_command" => comando(&arg("command"), si),
         altro => errore(format!("strumento sconosciuto: {altro}")),
@@ -1159,6 +1178,69 @@ fn ricorda(testo: &str, si: bool) -> Esito {
             testo: "Fatto salvato in memoria.".into(),
         },
         Err(e) => errore(format!("memoria non salvata: {e}")),
+    }
+}
+
+/// Git nella cartella di lavoro. Le letture (status, diff, log) non cambiano nulla; add e commit chiedono conferma.
+fn git_tool(azione: &str, percorso: &str, messaggio: &str, si: bool) -> Esito {
+    let args: Vec<String> = match azione {
+        "status" => vec!["status".into(), "--short".into(), "--branch".into()],
+        "diff" if percorso.is_empty() => vec!["diff".into()],
+        "diff" => vec!["diff".into(), "--".into(), percorso.into()],
+        "log" => vec!["log".into(), "--oneline".into(), "-n".into(), "15".into()],
+        "add" => {
+            if !autorizza_scrittura(".", si, "Aggiungere file all'indice Git?") {
+                return rifiutato("aggiunta al repository annullata");
+            }
+            if percorso.is_empty() {
+                vec!["add".into(), "-A".into()]
+            } else {
+                vec!["add".into(), "--".into(), percorso.into()]
+            }
+        }
+        "commit" => {
+            if messaggio.trim().is_empty() {
+                return errore("git commit: serve un messaggio".into());
+            }
+            if !autorizza_scrittura(".", si, &format!("Creare il commit «{messaggio}»?")) {
+                return rifiutato("commit annullato");
+            }
+            vec!["commit".into(), "-m".into(), messaggio.into()]
+        }
+        altro => {
+            return errore(format!(
+                "git: azione sconosciuta «{altro}» (usa status, diff, log, add, commit)"
+            ))
+        }
+    };
+    let uscita = match Command::new("git").args(&args).output() {
+        Ok(u) => u,
+        Err(e) => return errore(format!("git non avviabile: {e}")),
+    };
+    let mut testo = String::from_utf8_lossy(&uscita.stdout).to_string();
+    let errori = String::from_utf8_lossy(&uscita.stderr);
+    if !errori.trim().is_empty() {
+        testo.push_str("\n[stderr]\n");
+        testo.push_str(&errori);
+    }
+    if testo.trim().is_empty() {
+        testo = "(nessun output)".into();
+    }
+    let codice = uscita
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "?".into());
+    Esito {
+        riga: format!("git {} (uscita {codice})", args[0]),
+        testo: format!("uscita {codice}\n{}", tronca(&testo, 4_000)),
+    }
+}
+
+fn rifiutato(motivo: &str) -> Esito {
+    Esito {
+        riga: motivo.to_string(),
+        testo: format!("L'utente ha rifiutato: {motivo}."),
     }
 }
 
