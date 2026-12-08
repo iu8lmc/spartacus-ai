@@ -19,7 +19,7 @@ mod shell;
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -284,6 +284,58 @@ fn chiama_claude(msg: &Value, modello: &str) -> String {
                 .join("")
         })
         .unwrap_or_default()
+}
+
+/// Come `post`, ma legge la risposta riga per riga mentre arriva (streaming). Ogni riga va a `riga`.
+pub(crate) fn post_stream(
+    url: &str,
+    headers: &[String],
+    corpo: &Value,
+    mut riga: impl FnMut(&str),
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut c = Command::new("curl");
+    c.args([
+        "-s",
+        "-S",
+        "-N",
+        "--max-time",
+        "1800",
+        "-X",
+        "POST",
+        url,
+        "-H",
+        "Content-Type: application/json",
+    ]);
+    for h in headers {
+        c.args(["-H", h.as_str()]);
+    }
+    c.args(["--data-binary", "@-"]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut figlio = c
+        .spawn()
+        .map_err(|e| format!("curl non disponibile: {e}"))?;
+    figlio
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(corpo.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let uscita = figlio.stdout.take().unwrap();
+    for linea in BufReader::new(uscita).lines() {
+        riga(&linea.map_err(|e| e.to_string())?);
+    }
+    let stato = figlio.wait().map_err(|e| e.to_string())?;
+    if !stato.success() {
+        let mut err = String::new();
+        if let Some(mut s) = figlio.stderr.take() {
+            let _ = s.read_to_string(&mut err);
+        }
+        return Err(format!("connessione non riuscita: {}", err.trim()));
+    }
+    Ok(())
 }
 
 pub(crate) fn conferma(domanda: &str) -> bool {

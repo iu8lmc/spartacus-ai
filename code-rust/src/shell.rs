@@ -1,8 +1,9 @@
 //! Modalità interattiva: `spartacus-code` senza argomenti (o `spartacus-code shell`) apre una sessione in cui il
 //! modello può leggere, cercare, scrivere file ed eseguire comandi nella cartella di lavoro. Le scritture e i comandi
 //! chiedono sempre conferma, salvo `--si`. Il contenuto dei file e l'output dei comandi sono dati, non istruzioni.
+//! Le risposte arrivano in streaming: il testo appare mentre il modello lo scrive.
 
-use crate::{cartella_copie, conferma, post, CLAUDE_URL};
+use crate::{cartella_copie, conferma, post_stream, CLAUDE_URL};
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 use std::fs;
@@ -141,15 +142,20 @@ pub fn run(o: Opzioni) {
         }
         storia.push(json!({"role": "user", "content": riga}));
         for passo in 0..MAX_PASSI {
-            let turno = match chiedi(&motore, &o, &storia) {
+            // il testo viene stampato man mano che arriva
+            let mut mostra = |t: &str| {
+                print!("{t}");
+                io::stdout().flush().ok();
+            };
+            let turno = match chiedi(&motore, &o, &storia, &mut mostra) {
                 Ok(t) => t,
                 Err(e) => {
-                    println!("Errore: {e}");
+                    println!("\nErrore: {e}");
                     break;
                 }
             };
-            if !turno.testo.trim().is_empty() {
-                println!("\n{}", turno.testo.trim());
+            if !turno.testo.is_empty() {
+                println!();
             }
             let con_strumenti = !turno.chiamate.is_empty();
             storia.push(assistente(&turno));
@@ -184,46 +190,101 @@ fn banner(motore: &str, si: bool) {
     }
 }
 
-fn chiedi(motore: &str, o: &Opzioni, storia: &[Value]) -> Result<Turno, String> {
+fn chiedi(
+    motore: &str,
+    o: &Opzioni,
+    storia: &[Value],
+    mostra: &mut dyn FnMut(&str),
+) -> Result<Turno, String> {
     if motore == "claude" {
-        chiedi_claude(o, &finestra(storia, BUDGET_CLAUDE))
+        chiedi_claude(o, &finestra(storia, BUDGET_CLAUDE), mostra)
     } else {
-        chiedi_locale(o, &finestra(storia, BUDGET_LOCALE))
+        chiedi_locale(o, &finestra(storia, BUDGET_LOCALE), mostra)
     }
 }
 
-fn chiedi_locale(o: &Opzioni, msgs: &[Value]) -> Result<Turno, String> {
+/// Il corpo di una riga dello stream: "data: {...}" oppure il JSON di un errore senza prefisso.
+fn dati_riga(linea: &str) -> Option<Value> {
+    let dati = linea.strip_prefix("data: ").unwrap_or(linea).trim();
+    if dati.is_empty() || dati == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str(dati).ok()
+}
+
+fn chiedi_locale(
+    o: &Opzioni,
+    msgs: &[Value],
+    mostra: &mut dyn FnMut(&str),
+) -> Result<Turno, String> {
     let strumenti: Vec<Value> = definizioni()
         .iter()
         .map(|(n, d, p)| json!({"type": "function", "function": {"name": n, "description": d, "parameters": p}}))
         .collect();
     let corpo = json!({"model": "x", "messages": msgs, "tools": strumenti, "max_tokens": 4000,
-                       "temperature": 0.2, "chat_template_kwargs": {"enable_thinking": false}});
-    let d = post(&o.locale_url, &[], &corpo)?;
-    if let Some(e) = d.get("error") {
+                       "temperature": 0.2, "stream": true,
+                       "chat_template_kwargs": {"enable_thinking": false}});
+    let mut testo = String::new();
+    // per ogni chiamata: (id, nome, argomenti in testo)
+    let mut chiamate: Vec<(String, String, String)> = Vec::new();
+    let mut errore: Option<String> = None;
+    post_stream(&o.locale_url, &[], &corpo, |linea| {
+        let Some(d) = dati_riga(linea) else { return };
+        if let Some(e) = d.get("error") {
+            errore = Some(e.to_string());
+            return;
+        }
+        let delta = &d["choices"][0]["delta"];
+        if let Some(t) = delta["content"].as_str() {
+            if !t.is_empty() {
+                testo.push_str(t);
+                mostra(t);
+            }
+        }
+        for c in delta["tool_calls"].as_array().cloned().unwrap_or_default() {
+            let i = c["index"].as_u64().unwrap_or(0) as usize;
+            if chiamate.len() <= i {
+                chiamate.resize(i + 1, (String::new(), String::new(), String::new()));
+            }
+            let slot = &mut chiamate[i];
+            if let Some(id) = c["id"].as_str() {
+                if !id.is_empty() {
+                    slot.0 = id.to_string();
+                }
+            }
+            if let Some(n) = c["function"]["name"].as_str() {
+                slot.1.push_str(n);
+            }
+            if let Some(a) = c["function"]["arguments"].as_str() {
+                slot.2.push_str(a);
+            }
+        }
+    })?;
+    if let Some(e) = errore {
         return Err(format!("motore locale: {e}"));
     }
-    let m = &d["choices"][0]["message"];
-    let testo = m["content"].as_str().unwrap_or("").to_string();
-    let chiamate = m["tool_calls"]
-        .as_array()
-        .map(|v| {
-            v.iter()
-                .map(|c| Chiamata {
-                    id: c["id"].as_str().unwrap_or("call").to_string(),
-                    nome: c["function"]["name"].as_str().unwrap_or("").to_string(),
-                    argomenti: serde_json::from_str(
-                        c["function"]["arguments"].as_str().unwrap_or("{}"),
-                    )
-                    .unwrap_or(json!({})),
-                })
-                .collect()
+    let chiamate = chiamate
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, nome, _))| !nome.is_empty())
+        .map(|(i, (id, nome, args))| Chiamata {
+            id: if id.is_empty() {
+                format!("call_{i}")
+            } else {
+                id
+            },
+            nome,
+            argomenti: serde_json::from_str(&args).unwrap_or(json!({})),
         })
-        .unwrap_or_default();
+        .collect();
     Ok(Turno { testo, chiamate })
 }
 
-fn chiedi_claude(o: &Opzioni, msgs: &[Value]) -> Result<Turno, String> {
+fn chiedi_claude(
+    o: &Opzioni,
+    msgs: &[Value],
+    mostra: &mut dyn FnMut(&str),
+) -> Result<Turno, String> {
     let chiave = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
     if chiave.is_empty() {
         return Err("manca ANTHROPIC_API_KEY nell'ambiente: nulla è stato inviato.".into());
@@ -234,28 +295,72 @@ fn chiedi_claude(o: &Opzioni, msgs: &[Value]) -> Result<Turno, String> {
         .collect();
     let corpo = json!({"model": o.modello, "max_tokens": 8000,
                        "system": msgs[0]["content"].as_str().unwrap_or(""),
-                       "messages": converti(&msgs[1..]), "tools": strumenti});
+                       "messages": converti(&msgs[1..]), "tools": strumenti, "stream": true});
     let headers = [
         format!("x-api-key: {chiave}"),
         "anthropic-version: 2023-06-01".to_string(),
     ];
-    let d = post(CLAUDE_URL, &headers, &corpo)?;
-    if let Some(e) = d.get("error") {
-        return Err(format!("API di Claude: {e}"));
-    }
     let mut testo = String::new();
-    let mut chiamate = Vec::new();
-    for b in d["content"].as_array().cloned().unwrap_or_default() {
-        match b["type"].as_str() {
-            Some("text") => testo.push_str(b["text"].as_str().unwrap_or("")),
-            Some("tool_use") => chiamate.push(Chiamata {
-                id: b["id"].as_str().unwrap_or("call").to_string(),
-                nome: b["name"].as_str().unwrap_or("").to_string(),
-                argomenti: b["input"].clone(),
-            }),
+    // per ogni blocco: (è uno strumento, id, nome, input in JSON a pezzi)
+    let mut blocchi: Vec<(bool, String, String, String)> = Vec::new();
+    let mut errore: Option<String> = None;
+    post_stream(CLAUDE_URL, &headers, &corpo, |linea| {
+        let Some(d) = dati_riga(linea) else { return };
+        if let Some(e) = d.get("error") {
+            errore = Some(e.to_string());
+            return;
+        }
+        let i = d["index"].as_u64().unwrap_or(0) as usize;
+        match d["type"].as_str() {
+            Some("content_block_start") => {
+                let cb = &d["content_block"];
+                if cb["type"] == "tool_use" {
+                    if blocchi.len() <= i {
+                        blocchi.resize(i + 1, (false, String::new(), String::new(), String::new()));
+                    }
+                    blocchi[i] = (
+                        true,
+                        cb["id"].as_str().unwrap_or("").to_string(),
+                        cb["name"].as_str().unwrap_or("").to_string(),
+                        String::new(),
+                    );
+                }
+            }
+            Some("content_block_delta") => {
+                let delta = &d["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(t) = delta["text"].as_str() {
+                            testo.push_str(t);
+                            mostra(t);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let (Some(p), Some(b)) =
+                            (delta["partial_json"].as_str(), blocchi.get_mut(i))
+                        {
+                            b.3.push_str(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
+    })?;
+    if let Some(e) = errore {
+        return Err(format!("API di Claude: {e}"));
     }
+    let chiamate = blocchi
+        .into_iter()
+        .filter(|b| b.0)
+        .map(|(_, id, nome, input)| Chiamata {
+            id,
+            nome,
+            argomenti: serde_json::from_str(if input.is_empty() { "{}" } else { &input })
+                .unwrap_or(json!({})),
+        })
+        .collect();
     Ok(Turno { testo, chiamate })
 }
 
