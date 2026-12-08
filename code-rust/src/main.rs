@@ -14,6 +14,8 @@
 //! Le chiamate HTTP passano per `curl`, che è in Windows 10 e successivi e in Linux/macOS: così il programma non
 //! include una pila TLS propria.
 
+mod shell;
+
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 use std::fs;
@@ -23,8 +25,8 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMITE: usize = 300_000;
-const CLAUDE_URL: &str = "https://api.anthropic.com/v1/messages";
-const CLAUDE_MODELLO: &str = "claude-sonnet-5-5";
+pub(crate) const CLAUDE_URL: &str = "https://api.anthropic.com/v1/messages";
+pub(crate) const CLAUDE_MODELLO: &str = "claude-sonnet-5-5";
 const LOCALE_URL: &str = "http://127.0.0.1:8090/v1/chat/completions";
 const SISTEMA: &str = "Sei un assistente di programmazione. Rispondi in italiano. Quando ti chiedono di modificare un file, \
 restituisci il file completo modificato in un unico blocco di codice (```), senza altro codice. \
@@ -43,10 +45,52 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "uso: spartacus-code <ask|edit> --file FILE \"richiesta\" [--motore locale|claude] [--modello NOME] \
-         [--si] [--copie DIR] [--motore-url URL]"
+        "uso:\n  spartacus-code                       apre la shell interattiva\n  \
+         spartacus-code ask  --file FILE \"richiesta\"\n  \
+         spartacus-code edit --file FILE \"richiesta\"\n  \
+         opzioni: [--motore locale|claude] [--modello NOME] [--si] [--copie DIR] [--motore-url URL]"
     );
     std::process::exit(2);
+}
+
+/// Senza argomenti, o con `shell`: sessione interattiva.
+fn avvia_shell(v: &[String]) {
+    let mut o = shell::Opzioni {
+        motore: "locale".into(),
+        modello: CLAUDE_MODELLO.into(),
+        locale_url: LOCALE_URL.into(),
+        si: false,
+    };
+    let mut i = if v.first().map(|s| s.as_str()) == Some("shell") {
+        1
+    } else {
+        0
+    };
+    while i < v.len() {
+        match v[i].as_str() {
+            "--motore" => {
+                o.motore = v.get(i + 1).cloned().unwrap_or_else(|| usage());
+                i += 2;
+            }
+            "--modello" => {
+                o.modello = v.get(i + 1).cloned().unwrap_or_else(|| usage());
+                i += 2;
+            }
+            "--motore-url" => {
+                o.locale_url = v.get(i + 1).cloned().unwrap_or_else(|| usage());
+                i += 2;
+            }
+            "--si" => {
+                o.si = true;
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+    if o.motore != "locale" && o.motore != "claude" {
+        usage();
+    }
+    shell::run(o);
 }
 
 fn parse() -> Args {
@@ -112,7 +156,7 @@ fn parse() -> Args {
 }
 
 /// Dove vanno le copie dei file prima di una modifica: nei dati dell'utente, non accanto all'eseguibile.
-fn cartella_copie() -> PathBuf {
+pub(crate) fn cartella_copie() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
@@ -153,7 +197,7 @@ fn messaggi(richiesta: &str, nome: &str, testo: &str) -> Value {
 }
 
 /// Invia un corpo JSON con curl (il corpo passa da stdin, non dalla riga di comando).
-fn post(url: &str, headers: &[String], corpo: &Value) -> Result<Value, String> {
+pub(crate) fn post(url: &str, headers: &[String], corpo: &Value) -> Result<Value, String> {
     let mut c = Command::new("curl");
     c.args([
         "-s",
@@ -242,7 +286,7 @@ fn chiama_claude(msg: &Value, modello: &str) -> String {
         .unwrap_or_default()
 }
 
-fn conferma(domanda: &str) -> bool {
+pub(crate) fn conferma(domanda: &str) -> bool {
     print!("{domanda} [s/N] ");
     io::stdout().flush().ok();
     let mut r = String::new();
@@ -272,6 +316,11 @@ fn estrai_file(risposta: &str) -> Option<String> {
 }
 
 fn main() {
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    if v.is_empty() || v[0] == "shell" || v[0].starts_with("--") {
+        avvia_shell(&v);
+        return;
+    }
     let a = parse();
     let (testo, crlf) = leggi(&a.file);
     let nome = a

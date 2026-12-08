@@ -12,7 +12,29 @@ cargo build --release
 .\target\release\spartacus-code.exe --help
 ```
 
-## Uso
+## Shell interattiva
+
+```powershell
+spartacus-code                  # apre la sessione
+spartacus-code --motore claude  # stessa sessione, motore Claude (chiede conferma)
+```
+
+Nella sessione scrivi la richiesta e il modello può usare cinque strumenti:
+
+- `list_dir`: elenca una cartella;
+- `read_file`: legge un file di testo;
+- `search`: cerca un testo nei file, senza distinguere maiuscole (salta `target`, `.git`, `node_modules`);
+- `write_file`: scrive un file. Mostra il diff e chiede conferma. Prima salva l'originale nei backup;
+- `run_command`: esegue un comando (PowerShell su Windows). Mostra il comando e chiede conferma.
+
+Comandi della sessione: `/motore locale|claude`, `/reset` (azzera la conversazione), `/aiuto`, `/esci`.
+
+- Le letture e le ricerche non chiedono conferma. Le scritture e i comandi la chiedono sempre, salvo `--si`.
+- Con il motore claude il contenuto dei file letti esce dal PC: lo script lo segnala e chiede conferma prima di passarci.
+- Con il motore locale la storia viene accorciata per restare nei 16K di contesto: su conversazioni lunghe usa `/reset`.
+- Il limite di strumenti per richiesta è 12 passi.
+
+## Uso dei comandi singoli
 
 ```powershell
 spartacus-code ask  --file ..\web\spartacus_chat.py "cosa fa questa funzione?"
@@ -45,5 +67,6 @@ spartacus-code edit --file prova.py "aggiungi una docstring alla funzione"
 
 ## Stato
 
+La shell interattiva è stata provata sul motore locale (lettura, rifiuto e approvazione di scrittura e comando) e sul motore Claude con una chiamata reale, anche con uno strumento. 
 Provato sul motore locale: domanda, rifiuto dei binari, errore senza chiave, rifiuto di scrittura senza «s»,
-scrittura con backup e fine riga CRLF conservata, `--si`. **Non provato:** il motore claude con una chiave reale.
+scrittura con backup e fine riga CRLF conservata, `--si`. 
