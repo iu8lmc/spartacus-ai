@@ -56,6 +56,11 @@ fn errore(msg: String) -> Esito {
 fn definizioni() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
+            "edit_file",
+            "Modifica un file sostituendo un pezzo esatto di testo con un altro. old_text deve comparire una sola volta nel file, con spazi e a capo identici. Preferisci questo a write_file per cambiare una parte di un file.",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string", "description": "testo esatto da sostituire"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}),
+        ),
+        (
             "list_dir",
             "Elenca i file e le cartelle di una cartella. Il percorso è relativo alla cartella di lavoro o assoluto.",
             json!({"type": "object", "properties": {"path": {"type": "string", "description": "es. \".\" o \"src\""}}, "required": ["path"]}),
@@ -92,7 +97,16 @@ pub fn run(o: Opzioni) {
             println!("Uso il motore locale.");
         }
     }
-    let mut storia = vec![json!({"role": "system", "content": SISTEMA})];
+    let mut sistema = SISTEMA.to_string();
+    if let Ok(memo) = fs::read_to_string("SPARTACUS.md") {
+        println!(
+            "(istruzioni di progetto da SPARTACUS.md: {} byte)",
+            memo.len()
+        );
+        sistema.push_str("\n\nIstruzioni del progetto (SPARTACUS.md):\n");
+        sistema.push_str(&tronca(&memo, 20_000));
+    }
+    let mut storia = vec![json!({"role": "system", "content": sistema})];
     banner(&motore, o.si);
     loop {
         print!("\n{motore} > ");
@@ -294,8 +308,8 @@ fn chiedi_claude(
         .map(|(n, d, p)| json!({"name": n, "description": d, "input_schema": p}))
         .collect();
     let corpo = json!({"model": o.modello, "max_tokens": 8000,
-                       "system": msgs[0]["content"].as_str().unwrap_or(""),
-                       "messages": converti(&msgs[1..]), "tools": strumenti, "stream": true});
+                       "system": [{"type": "text", "text": msgs[0]["content"].as_str().unwrap_or(""), "cache_control": {"type": "ephemeral"}}],
+                       "messages": marca_cache(converti(&msgs[1..])), "tools": strumenti, "stream": true});
     let headers = [
         format!("x-api-key: {chiave}"),
         "anthropic-version: 2023-06-01".to_string(),
@@ -304,6 +318,7 @@ fn chiedi_claude(
     // per ogni blocco: (è uno strumento, id, nome, input in JSON a pezzi)
     let mut blocchi: Vec<(bool, String, String, String)> = Vec::new();
     let mut errore: Option<String> = None;
+    let mut uso = Value::Null;
     post_stream(CLAUDE_URL, &headers, &corpo, |linea| {
         let Some(d) = dati_riga(linea) else { return };
         if let Some(e) = d.get("error") {
@@ -325,6 +340,9 @@ fn chiedi_claude(
                         String::new(),
                     );
                 }
+            }
+            Some("message_start") => {
+                uso = d["message"]["usage"].clone();
             }
             Some("content_block_delta") => {
                 let delta = &d["delta"];
@@ -350,6 +368,12 @@ fn chiedi_claude(
     })?;
     if let Some(e) = errore {
         return Err(format!("API di Claude: {e}"));
+    }
+    if uso.is_object() {
+        println!(
+            "  · token: {} nuovi, {} letti dalla cache, {} scritti in cache",
+            uso["input_tokens"], uso["cache_read_input_tokens"], uso["cache_creation_input_tokens"]
+        );
     }
     let chiamate = blocchi
         .into_iter()
@@ -379,6 +403,21 @@ fn assistente(t: &Turno) -> Value {
             .into();
     }
     m
+}
+
+/// Segna l'ultimo messaggio come punto di cache: il turno successivo rilegge la storia dalla cache.
+fn marca_cache(mut msgs: Vec<Value>) -> Vec<Value> {
+    if let Some(ultimo) = msgs.last_mut() {
+        if let Some(t) = ultimo["content"].as_str().map(|s| s.to_string()) {
+            ultimo["content"] = json!([{"type": "text", "text": t}]);
+        }
+        if let Some(arr) = ultimo["content"].as_array_mut() {
+            if let Some(b) = arr.last_mut() {
+                b["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
+    }
+    msgs
 }
 
 /// Storia nella forma di Anthropic: i risultati degli strumenti diventano blocchi tool_result.
@@ -462,6 +501,7 @@ fn esegui(c: &Chiamata, si: bool) -> Esito {
         "read_file" => leggi_file(&arg("path")),
         "search" => cerca(&arg("text"), &arg("path")),
         "write_file" => scrivi(&arg("path"), &arg("content"), si),
+        "edit_file" => modifica(&arg("path"), &arg("old_text"), &arg("new_text"), si),
         "run_command" => comando(&arg("command"), si),
         altro => errore(format!("strumento sconosciuto: {altro}")),
     }
@@ -635,6 +675,51 @@ fn scrivi(p: &str, nuovo: &str, si: bool) -> Esito {
         Ok(()) => Esito {
             riga: format!("scritto {p} ({} righe)", nuovo.lines().count()),
             testo: "File scritto.".into(),
+        },
+        Err(e) => errore(format!("scrittura di {p} fallita: {e}")),
+    }
+}
+
+/// Sostituisce un testo che deve comparire una sola volta nel file. Mostra il diff, chiede conferma, salva l'originale.
+fn modifica(p: &str, vecchio_testo: &str, nuovo_testo: &str, si: bool) -> Esito {
+    let path = Path::new(p);
+    let testo = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return errore(format!("edit_file {p}: {e}")),
+    };
+    if vecchio_testo.is_empty() {
+        return errore("edit_file: old_text vuoto".into());
+    }
+    let n = testo.matches(vecchio_testo).count();
+    if n != 1 {
+        return errore(format!(
+            "edit_file {p}: il testo da sostituire compare {n} volte, deve comparire una sola volta. Rileggi il file e controlla spazi e a capo."
+        ));
+    }
+    let nuovo = testo.replacen(vecchio_testo, nuovo_testo, 1);
+    println!("\n--- modifica di {p}");
+    mostra_diff(&testo, &nuovo);
+    if !si && !conferma("Applicare la modifica?") {
+        return Esito {
+            riga: format!("modifica di {p} annullata"),
+            testo: "L'utente ha rifiutato la modifica.".into(),
+        };
+    }
+    let cartella = cartella_copie();
+    let _ = fs::create_dir_all(&cartella);
+    let stampa = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let nome = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let _ = fs::write(cartella.join(format!("{nome}.{stampa}")), &testo);
+    match fs::write(path, &nuovo) {
+        Ok(()) => Esito {
+            riga: format!("modificato {p}"),
+            testo: "Modifica applicata.".into(),
         },
         Err(e) => errore(format!("scrittura di {p} fallita: {e}")),
     }
