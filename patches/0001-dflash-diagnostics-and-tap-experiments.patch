@@ -1,5 +1,5 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index db54aef53..61b24b7d7 100644
+index db54aef53..f90608f78 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1,3 +1,4 @@
@@ -71,6 +71,31 @@ index db54aef53..61b24b7d7 100644
          int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
          if (ret != 0) {
              LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+@@ -1734,6 +1778,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
++                // prova: LLAMA_DFLASH_ENT_TAU=<nats> ferma la bozza quando l'entropia dei punteggi supera la soglia
++                {
++                    static const float ent_tau = getenv("LLAMA_DFLASH_ENT_TAU") ? (float) atof(getenv("LLAMA_DFLASH_ENT_TAU")) : -1.0f;
++                    if (ent_tau > 0.0f) {
++                        float mx = scores[0];
++                        for (int32_t k = 1; k < top_k; ++k) mx = std::max(mx, scores[k]);
++                        double z = 0.0;
++                        for (int32_t k = 0; k < top_k; ++k) z += std::exp((double) scores[k] - mx);
++                        double H = 0.0;
++                        for (int32_t k = 0; k < top_k; ++k) {
++                            const double pk = std::exp((double) scores[k] - mx) / z;
++                            if (pk > 0.0) H -= pk * std::log(pk);
++                        }
++                        if (H > ent_tau) {
++                            break;
++                        }
++                    }
++                }
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
 diff --git a/conversion/qwen.py b/conversion/qwen.py
 index 02e4cb3ed..119f804c5 100644
 --- a/conversion/qwen.py
@@ -86,7 +111,7 @@ index 02e4cb3ed..119f804c5 100644
                  setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
              target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e4436..524896aa4 100644
+index 4485e4436..2435d5ff4 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -16,6 +16,9 @@
@@ -99,7 +124,7 @@ index 4485e4436..524896aa4 100644
  #include <cmath>
  #include <cstring>
  #include <limits>
-@@ -160,6 +163,44 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+@@ -160,6 +163,67 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
      /*.n_tokens_per_seq =*/ 1,
  };
  
@@ -107,6 +132,29 @@ index 4485e4436..524896aa4 100644
 +// prova: copia su file le uscite di ogni strato del drafter DFlash.
 +// record: int32 call, int32 nome_len, nome, int32 il, int64 ne[4], int32 tipo, int64 nbytes, byte dati.
 +// una chiamata di bozza inizia con il tensore "inp_noise_embd".
++// prova di routing: LLAMA_MOE_TRACE=<file> registra gli esperti scelti (ffn_moe_topk) per strato e per batch
++static bool moe_trace_cb(struct ggml_tensor * t, bool ask, void * /*ud*/) {
++    const std::string name = t->name;
++    const size_t dash = name.rfind('-');
++    if (dash == std::string::npos || name.compare(0, dash, "ffn_moe_topk") != 0) {
++        return ask ? false : true;
++    }
++    if (ask) return true;
++    const int32_t il = atoi(name.c_str() + dash + 1);
++    const char * path = getenv("LLAMA_MOE_TRACE");
++    if (!path || t->type != GGML_TYPE_I32) return true;
++    const int64_t nb = (int64_t) ggml_nbytes(t);
++    std::vector<int32_t> buf((size_t) (nb / 4));
++    ggml_backend_tensor_get(t, buf.data(), 0, (size_t) nb);
++    FILE * fd = fopen(path, "ab");
++    if (!fd) return true;
++    const int32_t nused = (int32_t) t->ne[0], ntok = (int32_t) t->ne[1];
++    fwrite(&il, 4, 1, fd); fwrite(&ntok, 4, 1, fd); fwrite(&nused, 4, 1, fd);
++    fwrite(buf.data(), 4, buf.size(), fd);
++    fclose(fd);
++    return true;
++}
++
 +static bool dflash_layer_dump_cb(struct ggml_tensor * t, bool ask, void * /*ud*/) {
 +    static int call = -1;
 +    static const char * want[] = { "inp_noise_embd", "fc_out", "noise_norm", "attn_conv_in", "Qcur", "Kcur", "Vcur",
@@ -144,11 +192,14 @@ index 4485e4436..524896aa4 100644
  llama_context::llama_context(
          const llama_model & model,
                llama_context_params params) :
-@@ -231,6 +272,10 @@ llama_context::llama_context(
+@@ -231,6 +295,13 @@ llama_context::llama_context(
  
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
 +    // prova: LLAMA_DFLASH_LAYER_DUMP=<prefisso> registra le uscite per strato del drafter DFlash (vedi dflash_layer_dump_cb)
++    if (getenv("LLAMA_MOE_TRACE") && !cparams.cb_eval) {
++        cparams.cb_eval = moe_trace_cb;
++    }
 +    if (model.arch == LLM_ARCH_DFLASH && getenv("LLAMA_DFLASH_LAYER_DUMP") && !cparams.cb_eval) {
 +        cparams.cb_eval = dflash_layer_dump_cb;
 +    }
