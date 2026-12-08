@@ -69,28 +69,38 @@ Regola: si smette di proporre token quando l'entropia dei punteggi del selettore
 
 Le bozze diventano più precise ma molto più corte, e la verifica costa lo stesso: nessun guadagno.
 
-## Routing degli esperti (traccia di `ffn_moe_topk`, 8 dicembre 2026)
+## Routing degli esperti (8 dicembre 2026, corretto lo stesso giorno)
 
-Una generazione di 66 token, 40 strati, 8 esperti per strato:
-- **ripetizione tra token consecutivi: 75,3%** (contata con due metodi);
-- cache LRU simulata sulla traccia: 83,0% / 86,4% / 88,4% di hit con 22 / 44 / 88 esperti per strato;
-- un predittore «come il token precedente» non recupera nessun miss: quegli esperti sono già in una LRU;
-- con circa 41 esperti per strato, **il 61,1% delle coppie strato-token non ha nessun miss**.
+**Correzione.** Una prima versione di questa sezione dava il 75,3% di ripetizione tra token consecutivi, l'86,4% di hit
+con 44 esperti per strato e il 61,1% di coppie strato-token senza miss. Quei numeri venivano da una traccia di
+`ffn_moe_topk` letta male: i record hanno lunghezza variabile (il tensore è una vista non contigua) e la generazione
+aveva l'MTP, con passi di 2 token. Non valgono.
+
+Numeri rifatti con i logit del router (`ffn_moe_logits`, prova del pre-gating qui sotto; controllo: router applicato
+all'ingresso salvato = logit salvati, errore relativo 7,7e-7). Q4_K_XL, 4 domande, 396 token generati, 40 strati,
+8 esperti per strato, cache LRU simulata per strato sulle 4 domande di seguito, primi 20 token per strato esclusi:
+
+- **ripetizione con il token precedente: 47,8%** (con gli ultimi 2 token 55,9%, con gli ultimi 4 64,5%; contata con due
+  script diversi: 47,7% e 47,8%);
+- LRU con 22 / 41 / 44 / 88 esperti per strato: 65,5% / 77,7% / 79,0% / 90,8% di hit, 110 / 72 / 67 / 29 miss per token;
+- con 41 esperti per strato solo il 27,4% delle coppie strato-token non ha miss.
 
 ## Costo di un miss (sweep della cache, binario installato, senza MTP, 8 dicembre 2026)
 
-Secondo giro di 4 domande da 150 token (il primo è riscaldamento):
+Secondo giro di 4 domande da 150 token (il primo è riscaldamento). Miss per token dalla LRU simulata qui sopra (la cache
+vera usa un'altra politica, quindi sono stime):
 
-| Cache | token/s | ms per token | miss per token (LRU simulata) |
-|---|---|---|---|
-| 500 MiB | 32,6 | 30,7 | 288 |
-| 1000 MiB | 35,4 | 28,2 | 68 |
-| 2000 MiB | 40,1 | 24,9 | 50 |
-| 3000 MiB | 41,9 | 23,9 | 44 |
+| Cache | Esperti per strato | token/s | ms per token | miss per token (LRU) |
+|---|---|---|---|---|
+| 500 MiB | ~7 | 32,6 | 30,7 | 257 |
+| 1000 MiB | ~14 | 35,4 | 28,2 | 140 |
+| 2000 MiB | ~28 | 40,1 | 24,9 | 95 |
+| 3000 MiB | ~41 | 41,9 | 23,9 | 72 |
 
-Un miss costa circa 0,18–0,19 ms (due coppie di punti concordano). Estrapolando a zero miss: circa 15,7 ms per token
-(circa 64 token/s senza MTP). Leggere un esperto dalla RAM a 35 GB/s richiederebbe circa 0,05 ms: il costo di un miss
-non è dominato dai byte. Gli slot per strato in tabella sono calcolati sullo strato 0 e sovrastimano di circa il 10%.
+Un miss costa circa 0,04–0,06 ms (le tre coppie di punti con 41 esperti danno 0,042, 0,063 e 0,037). Estrapolando a
+zero miss restano circa 19–21 ms per token, cioè circa 47–51 token/s senza MTP: a 3000 MiB i miss pesano circa 3–4 ms
+su 24. La prima versione di questa sezione (0,18 ms per miss, tetto 64 token/s) usava i miss della traccia letta male.
+Il tempo per token è dominato dal costo fisso, non dai miss.
 
 ## Dove aspetta la scheda (strumento `tools/spartacus_tune.py`, 8 dicembre 2026)
 
@@ -141,6 +151,93 @@ incorporato, finestra 8, 22 thread), salvo dove indicato:
 
 Senza opzioni con perdita `strata-poly` è alla pari con llama.cpp (47,3 contro 49,6 sul Q4, 60,5 contro 60,0 sul Q3).
 `--tail-skip 4` non calcola gli esperti fuori VRAM che ogni token mette dal quinto posto in giù, e `--defer-rank 4`
-somma un esperto mancato allo strato dopo: entrambi cambiano le risposte, e la loro qualità su questo modello non è
-ancora misurata. Le misure di velocità dei due motori non sono identiche: `strata-poly` conta (generati - 1) / tempo di
+somma un esperto mancato allo strato dopo: entrambi cambiano le risposte (qualità misurata nella
+sezione qui sotto). Le misure di velocità dei due motori non sono identiche: `strata-poly` conta (generati - 1) / tempo di
 decodifica, llama.cpp il proprio `predicted_per_second`.
+
+### Qualità delle opzioni di PolyStrata (risposte forzate, 8 dicembre 2026)
+
+Metodo: il Q4_K_XL senza opzioni scrive 4 risposte da 150 token a temperatura 0 con i 40 token più probabili di ogni
+passo (riferimento). Ogni configurazione riscrive le stesse risposte forzate (`--follow`); per ogni passo si calcolano
+la KL sui 40 token del riferimento e se il token più probabile è lo stesso. 600 passi per configurazione. Una seconda
+passata identica del riferimento misura il rumore. Le due medie sono state ricalcolate con un secondo programma
+indipendente.
+
+| Configurazione | KL media | stesso token più probabile |
+|---|---|---|
+| Q4_K_XL, seconda passata (rumore) | 0,011 | 96,8% |
+| Q4_K_XL, `--defer-rank 4` | 0,048 | 94,0% |
+| Q4_K_XL, `--tail-skip 4` | 0,059 | 92,7% |
+| Q4_K_XL, `--tail-skip 4 --defer-rank 4` | 0,052 | 93,2% |
+| esperti Q3_K ricavati dal Q4 | 0,078 | 91,3% |
+| esperti Q3_K, `--tail-skip 4 --defer-rank 4` | 0,107 | 89,8% |
+
+## Qwen4-35B-A3B UD-Q3_K_XL di Unsloth (8 dicembre 2026)
+
+Il 3 bit pubblicato da Unsloth (Apache-2.0), fatto dai pesi originali. La seconda parte del file è identica byte per
+byte a quella del Q4_K_XL (stesso SHA-256). Con llama.cpp b12966 e MTP n-max 1 fa 55,8 token/s (meno dei 60,0 del Q3
+ricavato dal Q4), ma su `strata-poly` senza opzioni la sua qualità è molto migliore: KL 0,040 contro 0,078.
+
+## Ricerca automatica delle opzioni (`tools/spartacus_autopoly.py`, 8 dicembre 2026)
+
+Q3_K_XL su `strata-poly`. Il profilo degli esperti si costruisce su 8 domande diverse da quelle di prova; poi un giro di
+riscaldamento e le 4 domande di prova; per ogni configurazione velocità e qualità con il metodo qui sopra. La ricerca
+cambia un'opzione alla volta e tiene la modifica se guadagna almeno 1 token/s con KL non oltre 0,07. Partenza
+`--tail-skip 4 --defer-rank 4`:
+
+| Passo | token/s | KL | esito |
+|---|---|---|---|
+| partenza (ripetuta: 77,15 e 76,77) | 77,2 | 0,063 | rumore di 0,4 token/s |
+| `--threads` 8 / 12 / 16 (default 22) | 77,2 / 77,2 / 77,3 | 0,060–0,062 | nessun effetto |
+| `--window` 4 / 6 | 74,2 / **78,8** | 0,059 / 0,060 | 6 tenuta |
+| `--expert-swaps` 32 / 128 / 256 (default 64) | 77,8 / 74,6 / 75,0 | 0,054–0,062 | peggio |
+| `--lock-experts` | **83,2** | 0,056 | tenuta |
+| `--cold-lut` | 82,2 | 0,058 | scartata |
+| `--vram-pool` | **85,9** | 0,059 | tenuta |
+| `--tail-skip` 2 / 3 / 5 / 6 | 90,3 / 85,7 / 69,6 / 77,4 | 0,070 / 0,059 / 0,053 / 0,052 | 2 tenuta, al limite |
+| `--defer-rank 6` | 85,7 | 0,078 | oltre il limite |
+| `--kv q8_0` | 86,6 | 0,071 | oltre il limite |
+| `--cold-q2-lut` (esperti in RAM a 2 bit) | 95,8 | 0,079 | oltre il limite |
+
+Il valore di 69,6 con `--tail-skip 5` non è spiegato.
+
+### Conferma: tre giri ripetuti a turno
+
+| Configurazione | giri (token/s) | media | dev. std | KL | stesso token |
+|---|---|---|---|---|---|
+| Q3_K_XL senza opzioni | 55,6 / 57,0 / 54,7 | 55,8 | 1,2 | 0,040 | 94,2% |
+| `--window 6 --lock-experts --vram-pool` | 64,5 / 72,6 / 71,1 | 69,4 | 4,3 | 0,042 | 93,3% |
+| + `--tail-skip 4 --defer-rank 4` | 78,5 / 87,3 / 80,4 | **82,1** | 4,6 | 0,061 | 93,2% |
+| + `--tail-skip 2 --defer-rank 4` | 87,2 / 87,9 / 85,0 | 86,7 | 1,5 | 0,080 | 90,8% |
+
+Medie e deviazioni ricalcolate a parte in Python. Le tre opzioni senza perdita danno +24% senza cambiare la qualità
+(KL 0,042 contro 0,040). Oltre gli 80 token/s si arriva solo con `--tail-skip`. Con `--tail-skip 2` la KL della
+conferma (0,080) supera il limite di 0,07 che nella ricerca era stato appena rispettato (0,070): anche la misura di
+qualità varia tra una prova e l'altra. Entro il limite resta `--tail-skip 4`, 82,1 token/s, con giri da 78,5 a 87,3.
+
+### La chat sul motore veloce
+
+`web/spartacus_chat.py` serve la pagina della chat sulla porta 8090 e passa `/v1/*`, `/props` e `/health` al server
+OpenAI di PolyStrata (`terminal/serve/server.py --engine strata`, porta 8190), con il Q3_K_XL e
+`--window 6 --lock-experts --vram-pool --tail-skip 4 --defer-rank 4`. Attraverso la chat, risposte da 200 token:
+77,8 / 80,7 / 81,4 token/s, e 71,4 su una risposta da 62 token; primo token in circa 0,4 s. Chiamate agli strumenti in
+streaming, ricerca e lettura di una pagina provate nella pagina vera.
+
+## Pre-gating, la prova "Costas" (8 dicembre 2026) - scartata
+
+Idea: come in un segnale con sincronismo noto, sapere in anticipo quali esperti userà uno strato, così il processore
+parte senza aspettare il router della scheda (in `strata-poly` l'attesa del router vale circa 4 ms su 12,9 per token).
+Il motore di prova salva l'ingresso dell'attenzione, l'ingresso della FFN e i logit del router di ogni strato
+(`LLAMA_PREGATE_DUMP`); `analizza.py` applica il router dello strato a ingressi precedenti. Q4_K_XL, 4 domande,
+396 token generati, 15.840 coppie strato-token:
+
+| Previsione | esperti veri trovati (8 previsti) | con 16 previsti | peso del router coperto (8 / 16) |
+|---|---|---|---|
+| A: router sull'ingresso dell'attenzione dello stesso strato | 51,4% | 68,6% | 58,3% / 73,3% |
+| B: router sull'ingresso FFN dello strato prima | 60,5% | 77,4% | 66,7% / 80,9% |
+| T: esperti del token precedente | 47,7% | - | 52,3% |
+
+Una taratura per strato (un fattore per ognuna delle 2048 componenti, imparato su 2 domande e provato sulle altre 2)
+cambia meno di un punto (B con 8 previsti: da 60,8% a 61,7%). Per far partire il processore prima servirebbe indovinare
+circa 9 esperti su 10; con 16 candidati se ne trovano meno di 8 su 10 e metà del lavoro sarebbe sprecato. Strada chiusa
+in questa forma.

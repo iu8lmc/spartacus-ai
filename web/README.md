@@ -5,6 +5,8 @@ Tre file, nessuna dipendenza oltre a Python 3 e a `llama-server`:
 - `ui/index.html`: la pagina della chat. `llama-server --path <cartella di ui>` la serve sulla stessa porta del modello.
 - `spartacus_web.py`: il servizio per internet, su `127.0.0.1:8091`.
 - `spartacus_pc.py`: il servizio per il PC, su `127.0.0.1:8092`.
+- `spartacus_chat.py` (facoltativo): serve la pagina sulla porta 8090 e passa le richieste al server OpenAI di
+  PolyStrata, al posto di `llama-server --path`. Riscrive il rifiuto per contesto pieno nella forma di llama.cpp.
 
 La pagina dà al modello, quando le caselle **Internet** e **PC** sono accese, questi strumenti (tool calling di
 `llama-server`, attivo con i template Jinja):
@@ -27,6 +29,9 @@ python -I spartacus_web.py --porta 8091 --origine http://127.0.0.1:8090
 python -I spartacus_pc.py  --porta 8092 --origine http://127.0.0.1:8090 --radice "C:\Users\<utente>\Documents" --radice E:\
 llama-server -m MODELLO.gguf --port 8090 --path ui ...
 ```
+
+Con PolyStrata al posto di `llama-server`: avviare il suo server OpenAI (`terminal/serve/server.py --engine strata
+--config <config.json> --port 8190`), poi `python -I spartacus_chat.py --porta 8090 --motore http://127.0.0.1:8190`.
 
 ## Ricerca
 

@@ -111,7 +111,7 @@ index 02e4cb3ed..119f804c5 100644
                  setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
              target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e4436..2435d5ff4 100644
+index 4485e4436..c5c1bd7e1 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -16,6 +16,9 @@
@@ -124,7 +124,7 @@ index 4485e4436..2435d5ff4 100644
  #include <cmath>
  #include <cstring>
  #include <limits>
-@@ -160,6 +163,67 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+@@ -160,6 +163,93 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
      /*.n_tokens_per_seq =*/ 1,
  };
  
@@ -150,6 +150,32 @@ index 4485e4436..2435d5ff4 100644
 +    if (!fd) return true;
 +    const int32_t nused = (int32_t) t->ne[0], ntok = (int32_t) t->ne[1];
 +    fwrite(&il, 4, 1, fd); fwrite(&ntok, 4, 1, fd); fwrite(&nused, 4, 1, fd);
++    fwrite(buf.data(), 4, buf.size(), fd);
++    fclose(fd);
++    return true;
++}
++
++// prova "Costas" (pre-gating): LLAMA_PREGATE_DUMP=<file> registra, per ogni strato, gli ingressi misti dell'attenzione e
++// della FFN (hc_mixed, due per strato, in quest'ordine) e i logit del router (ffn_moe_logits), per misurare fuori dal
++// motore se gli esperti di uno strato si possono prevedere prima della sua attenzione.
++static bool pregate_dump_cb(struct ggml_tensor * t, bool ask, void * /*ud*/) {
++    const std::string name = t->name;
++    const size_t dash = name.rfind('-');
++    if (dash == std::string::npos || !isdigit((unsigned char) name[dash + 1])) return ask ? false : true;
++    const std::string base = name.substr(0, dash);
++    const int32_t kind = base == "hc_mixed" ? 0 : base == "ffn_moe_logits" ? 1 : -1;
++    if (kind < 0) return ask ? false : true;
++    if (ask) return true;
++    const char * path = getenv("LLAMA_PREGATE_DUMP");
++    if (!path || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return true;
++    const int32_t il = atoi(name.c_str() + dash + 1);
++    const int64_t nb = (int64_t) ggml_nbytes(t);
++    std::vector<float> buf((size_t) (nb / 4));
++    ggml_backend_tensor_get(t, buf.data(), 0, (size_t) nb);
++    FILE * fd = fopen(path, "ab");
++    if (!fd) return true;
++    const int32_t ne0 = (int32_t) t->ne[0], ne1 = (int32_t) (ggml_nelements(t) / t->ne[0]);
++    fwrite(&kind, 4, 1, fd); fwrite(&il, 4, 1, fd); fwrite(&ne0, 4, 1, fd); fwrite(&ne1, 4, 1, fd);
 +    fwrite(buf.data(), 4, buf.size(), fd);
 +    fclose(fd);
 +    return true;
@@ -192,13 +218,16 @@ index 4485e4436..2435d5ff4 100644
  llama_context::llama_context(
          const llama_model & model,
                llama_context_params params) :
-@@ -231,6 +295,13 @@ llama_context::llama_context(
+@@ -231,6 +321,16 @@ llama_context::llama_context(
  
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
 +    // prova: LLAMA_DFLASH_LAYER_DUMP=<prefisso> registra le uscite per strato del drafter DFlash (vedi dflash_layer_dump_cb)
 +    if (getenv("LLAMA_MOE_TRACE") && !cparams.cb_eval) {
 +        cparams.cb_eval = moe_trace_cb;
++    }
++    if (getenv("LLAMA_PREGATE_DUMP") && model.arch != LLM_ARCH_DFLASH && !cparams.cb_eval) {
++        cparams.cb_eval = pregate_dump_cb;
 +    }
 +    if (model.arch == LLM_ARCH_DFLASH && getenv("LLAMA_DFLASH_LAYER_DUMP") && !cparams.cb_eval) {
 +        cparams.cb_eval = dflash_layer_dump_cb;

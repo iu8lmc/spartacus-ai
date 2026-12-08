@@ -4,28 +4,37 @@ Un motore di inferenza locale per modelli MoE su una scheda da 8 GB, costruito c
 strumenti che usiamo per misurarlo. Non commerciale.
 
 **Stato, onesto:**
-- Velocità misurata del modello Qwen4-35B-A3B su RTX 3060 Ti 8 GB: circa 46–50 token/s.
-- Obiettivo dichiarato: 80 token/s. **Non raggiunto e non dimostrato raggiungibile** con i dati attuali (vedi
-  `docs/MATH.md`).
+- Velocità misurata del modello Qwen4-35B-A3B su RTX 3060 Ti 8 GB, nostro fork di llama.cpp e Q4_K_XL: circa
+  46–50 token/s.
+- Con il motore `strata-poly` di [PolyStrata](https://github.com/simplexai-labs/PolyStrata) (MIT), il UD-Q3_K_XL e le
+  opzioni trovate dalla ricerca automatica: **82,1 token/s di media su tre giri ripetuti** (78,5 / 87,3 / 80,4), con
+  `--tail-skip 4`, che salta alcuni esperti e cambia un poco le risposte (KL 0,061 contro 0,040 senza opzioni). Senza
+  opzioni che cambiano le risposte: 69,4 token/s. L'obiettivo di 80 token/s è quindi superato in media, non in ogni
+  giro, e solo con un'opzione che costa qualità.
 - Il drafter DFlash2 è integrato ma **non migliora** la velocità (vedi `docs/RESULTS.md`).
-- Auto-regolazione: `tools/spartacus_tune.py` prova da solo le impostazioni su qualunque scheda NVIDIA, misura e tiene
-  la migliore. Un sistema che riscrive il proprio codice **non esiste**: lo strumento sceglie le impostazioni, non
-  modifica il motore.
-- Dove va il tempo (vedi `docs/RESULTS.md`): circa 44 miss di cache per token a circa 0,18 ms l'uno, e una scheda
-  ferma circa il 40% del tempo ad aspettare il processore a ogni strato.
+- Auto-regolazione: `tools/spartacus_tune.py` (llama.cpp) e `tools/spartacus_autopoly.py` (strata-poly) provano da
+  soli le impostazioni, misurano velocità e qualità e tengono la migliore. Un sistema che riscrive il proprio codice
+  **non esiste**: gli strumenti scelgono le impostazioni, non modificano il motore.
+- Dove va il tempo con llama.cpp (vedi `docs/RESULTS.md`): circa 72 miss di cache per token a circa 0,04–0,06 ms
+  l'uno (3–4 ms su 24), il resto è costo fisso; la scheda è ferma circa il 40% del tempo ad aspettare il processore.
 
 ## Cosa c'è nel repository
 
 - `patches/0001-…patch`: le modifiche al fork di llama.cpp (commit base `c0bdc415b`, licenza MIT). Contengono la
   diagnostica del drafter (dump per strato e per chiamata di bozza), gli esperimenti di tap, la bozza fermata
-  dall'entropia (`LLAMA_DFLASH_ENT_TAU`) e la traccia del routing degli esperti (`LLAMA_MOE_TRACE=<file>`). Tutto è
+  dall'entropia (`LLAMA_DFLASH_ENT_TAU`), la traccia del routing degli esperti (`LLAMA_MOE_TRACE=<file>`: i record
+  hanno lunghezza variabile, vedi `docs/RESULTS.md`) e il dump del pre-gating (`LLAMA_PREGATE_DUMP=<file>`). Tutto è
   attivo solo con variabili d'ambiente: nessuna modifica attiva di default.
 - `tools/spartacus_tune.py`: autoregolazione. Esempio:
   `python tools/spartacus_tune.py --bin <llama-server> --model <modello.gguf> --grid "cache=2500,3000;share=0.95;threads=12;mtp=0,1"`.
   Per ogni configurazione avvia il server, fa un giro di riscaldamento, misura token/s e occupazione della scheda,
   segnala il rischio di travaso della memoria video e salva la configurazione migliore.
+- `tools/spartacus_autopoly.py`: la stessa idea per `strata-poly`: costruisce il profilo degli esperti su domande
+  separate, misura velocità e qualità (KL contro un riferimento) e cambia un'opzione alla volta.
+- `tools/pregate_analizza.py`, `tools/pregate_calibra.py`: la prova del pre-gating (prevedere gli esperti prima del
+  router) sui dati di `LLAMA_PREGATE_DUMP`.
 - `web/`: la chat locale con internet (ricerca e lettura di pagine) e accesso al PC (file e comandi PowerShell, con
-  conferma per scritture e comandi). Vedi `web/README.md`.
+  conferma per scritture e comandi), e `spartacus_chat.py` per usarla con il server di PolyStrata. Vedi `web/README.md`.
 - `tools/ref_forward.py`: forward PyTorch del drafter DFlash2 (CPU), usato come riferimento.
 - `tools/compare_layers.py`: confronto strato per strato tra il forward e il motore.
 - `tools/align_test.py`: test di allineamento tra feature e token.
