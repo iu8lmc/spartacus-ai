@@ -117,7 +117,7 @@ pub fn run(o: Opzioni) {
     banner(&motore, o.si);
     loop {
         salva_sessione(&sessione, &storia);
-        print!("\n{motore} > ");
+        print!("\n{} > ", etichetta(&motore));
         io::stdout().flush().ok();
         let mut riga = String::new();
         match io::stdin().read_line(&mut riga) {
@@ -241,11 +241,20 @@ pub fn run(o: Opzioni) {
     }
 }
 
+/// Il nome mostrato davanti al prompt: con il motore locale è spartacuscode, con Claude resta il nome del motore.
+fn etichetta(motore: &str) -> &str {
+    if motore == "locale" {
+        "spartacuscode"
+    } else {
+        motore
+    }
+}
+
 fn banner(motore: &str, si: bool) {
     let cartella = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    println!("spartacus-code · motore {motore} · cartella {cartella}");
+    println!("spartacuscode · motore {motore} · cartella {cartella}");
     println!("Scrivi una richiesta. Comandi: /motore locale|claude, /reset, /annulla, /test, /permessi, /aiuto, /esci.");
     if si {
         println!("Attenzione: --si attivo, scritture e comandi partono senza conferma.");
