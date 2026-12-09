@@ -289,7 +289,14 @@ fn chiama_claude(msg: &Value, modello: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Vero quando l'utente ha premuto Ctrl+C durante una risposta del modello.
+pub(crate) static INTERROMPI: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Il processo `curl` della risposta in corso, da fermare su Ctrl+C.
+pub(crate) static FIGLIO_IN_CORSO: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
 /// Come `post`, ma legge la risposta riga per riga mentre arriva (streaming). Ogni riga va a `riga`.
+/// Se l'utente interrompe con Ctrl+C, ferma `curl` e restituisce l'errore "interrotto".
 pub(crate) fn post_stream(
     url: &str,
     headers: &[String],
@@ -297,6 +304,7 @@ pub(crate) fn post_stream(
     mut riga: impl FnMut(&str),
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
+    use std::sync::atomic::Ordering;
     let mut c = Command::new("curl");
     c.args([
         "-s",
@@ -320,6 +328,9 @@ pub(crate) fn post_stream(
     let mut figlio = c
         .spawn()
         .map_err(|e| format!("curl non disponibile: {e}"))?;
+    if let Ok(mut g) = FIGLIO_IN_CORSO.lock() {
+        *g = Some(figlio.id());
+    }
     figlio
         .stdin
         .take()
@@ -328,9 +339,18 @@ pub(crate) fn post_stream(
         .map_err(|e| e.to_string())?;
     let uscita = figlio.stdout.take().unwrap();
     for linea in BufReader::new(uscita).lines() {
+        if INTERROMPI.load(Ordering::Relaxed) {
+            break;
+        }
         riga(&linea.map_err(|e| e.to_string())?);
     }
     let stato = figlio.wait().map_err(|e| e.to_string())?;
+    if let Ok(mut g) = FIGLIO_IN_CORSO.lock() {
+        *g = None;
+    }
+    if INTERROMPI.load(Ordering::Relaxed) {
+        return Err("interrotto".into());
+    }
     if !stato.success() {
         let mut err = String::new();
         if let Some(mut s) = figlio.stderr.take() {

@@ -6,6 +6,7 @@ license = "MIT"
 description = "Spartacus Code: un modello migliora un file dalla riga di comando, con diff e conferma prima di scrivere."
 
 [dependencies]
+ctrlc = "3"
 regex = "1"
 rustyline = "14"
 serde_json = "1"

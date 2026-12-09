@@ -119,6 +119,24 @@ fn definizioni_tutte() -> Vec<(&'static str, &'static str, Value)> {
 }
 
 pub fn run(o: Opzioni) {
+    // Ctrl+C durante una risposta ferma il modello e torna al prompt; la shell resta aperta.
+    // Al prompt rustyline legge Ctrl+C come tasto, quindi il gestore non lo tocca.
+    let _ = ctrlc::set_handler(|| {
+        crate::INTERROMPI.store(true, Ordering::Relaxed);
+        if let Ok(g) = crate::FIGLIO_IN_CORSO.lock() {
+            if let Some(pid) = *g {
+                let _ = if cfg!(windows) {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output()
+                } else {
+                    std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .output()
+                };
+            }
+        }
+    });
     let config = leggi_config();
     // il motore predefinito può essere scelto nel file di configurazione; --motore sulla riga di comando prevale
     let mut motore = match (o.motore.as_str(), config["motore"].as_str()) {
@@ -220,6 +238,10 @@ pub fn run(o: Opzioni) {
                 annulla(1);
                 continue;
             }
+            "/punti" => {
+                elenca_punti();
+                continue;
+            }
             "/test" => {
                 match &test_cmd {
                     Some(c) => println!("Test dopo ogni modifica: {c}  (/test off per disattivarli)"),
@@ -228,6 +250,14 @@ pub fn run(o: Opzioni) {
                 continue;
             }
             _ => {}
+        }
+        if let Some(nome) = riga.strip_prefix("/punto ") {
+            salva_punto(nome);
+            continue;
+        }
+        if let Some(nome) = riga.strip_prefix("/annulla a ") {
+            annulla_a(nome);
+            continue;
         }
         if let Some(n) = riga.strip_prefix("/annulla ") {
             match n.trim().parse::<usize>() {
@@ -295,8 +325,17 @@ pub fn run(o: Opzioni) {
                 print!("{t}");
                 io::stdout().flush().ok();
             };
+            crate::INTERROMPI.store(false, Ordering::Relaxed);
             let turno = match chiedi(&motore, &o, &storia, &mut mostra) {
                 Ok(t) => t,
+                Err(e) if e == "interrotto" => {
+                    println!("\nRisposta interrotta.");
+                    // il messaggio dell'utente non ha avuto risposta: lo tolgo, così la prossima richiesta è pulita
+                    if storia.last().map(|m| m["role"] == "user").unwrap_or(false) {
+                        storia.pop();
+                    }
+                    break;
+                }
                 Err(e) => {
                     println!("\nErrore: {e}");
                     break;
@@ -379,7 +418,7 @@ fn banner(motore: &str, si: bool) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!("spartacuscode · motore {motore} · cartella {cartella}");
-    println!("Scrivi una richiesta. Comandi: /motore spartacuscode|claude, /reset, /annulla, /test, /permessi, /aiuto, /esci.");
+    println!("Scrivi una richiesta. Comandi: /motore spartacuscode|claude, /reset, /annulla [n|a <punto>], /punto <nome>, /punti, /test, /permessi, /aiuto, /esci. Ctrl+C ferma una risposta in corso.");
     if si {
         println!("Attenzione: --si attivo, scritture e comandi partono senza conferma.");
     } else {
@@ -1148,6 +1187,102 @@ fn registra_copia(path: &Path, vecchio: Option<&str>) {
 
 /// Riporta il file dell'ultima modifica com'era prima. Un file creato da zero viene rimosso.
 /// Chiede sempre conferma, anche con --si, perché è una scrittura.
+fn punti_path() -> std::path::PathBuf {
+    cartella_copie().join("punti.json")
+}
+
+/// L'ultima voce del registro delle modifiche, come testo; vuota se il registro è vuoto.
+fn ultima_voce_registro() -> String {
+    fs::read_to_string(registro_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn leggi_punti() -> serde_json::Map<String, Value> {
+    fs::read_to_string(punti_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Salva un punto di ripristino con un nome: ricordo l'ultima modifica registrata in quel momento.
+fn salva_punto(nome: &str) {
+    if nome.trim().is_empty() {
+        println!("Usa /punto <nome>.");
+        return;
+    }
+    let mut punti = leggi_punti();
+    punti.insert(
+        nome.trim().to_string(),
+        Value::String(ultima_voce_registro()),
+    );
+    let _ = fs::create_dir_all(cartella_copie());
+    if fs::write(punti_path(), Value::Object(punti).to_string()).is_ok() {
+        println!(
+            "Punto «{}» salvato. /annulla a {} torna a questo momento.",
+            nome.trim(),
+            nome.trim()
+        );
+    } else {
+        println!("Punto non salvato: cartella non scrivibile.");
+    }
+}
+
+fn elenca_punti() {
+    let punti = leggi_punti();
+    if punti.is_empty() {
+        println!("Nessun punto salvato. Usa /punto <nome> prima di fare modifiche.");
+        return;
+    }
+    println!("Punti di ripristino:");
+    for nome in punti.keys() {
+        println!("  {nome}");
+    }
+}
+
+/// Annulla tutte le modifiche fatte dopo un punto salvato con /punto.
+fn annulla_a(nome: &str) {
+    let punti = leggi_punti();
+    let Some(salvato) = punti.get(nome.trim()).and_then(|v| v.as_str()) else {
+        println!("Nessun punto «{}». Vedi /punti.", nome.trim());
+        return;
+    };
+    let righe: Vec<String> = fs::read_to_string(registro_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    let n = if salvato.is_empty() {
+        righe.len()
+    } else {
+        match righe.iter().rposition(|l| l == salvato) {
+            Some(p) => righe.len() - p - 1,
+            None => {
+                println!(
+                    "Il punto «{}» non è più nel registro: non annullo nulla.",
+                    nome.trim()
+                );
+                return;
+            }
+        }
+    };
+    if n == 0 {
+        println!("Nessuna modifica dopo il punto «{}».", nome.trim());
+        return;
+    }
+    println!(
+        "Annullo {n} modifiche fatte dopo il punto «{}».",
+        nome.trim()
+    );
+    annulla(n);
+}
+
 /// Annulla le ultime `n` modifiche, dalla più recente. Si ferma quando il registro è vuoto.
 fn annulla(n: usize) {
     for _ in 0..n {
@@ -1367,7 +1502,7 @@ fn leggi_config() -> Value {
 /// Elenca le sessioni salvate, la più recente prima, con il numero di messaggi.
 fn elenca_sessioni() {
     let dir = cartella_dati().join("sessioni");
-    let mut voci: Vec<(String, usize, u64)> = fs::read_dir(&dir)
+    let mut voci: Vec<(String, usize, u64, String)> = fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -1378,11 +1513,21 @@ fn elenca_sessioni() {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let msgs = fs::read_to_string(e.path())
+            let (msgs, anteprima) = fs::read_to_string(e.path())
                 .ok()
                 .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-                .map(|v| v.len())
-                .unwrap_or(0);
+                .map(|v| {
+                    let primo = v
+                        .iter()
+                        .filter(|m| m["role"] == "user")
+                        .filter_map(|m| m["content"].as_str())
+                        .find(|c| !c.starts_with("[Riassunto"))
+                        .unwrap_or("")
+                        .replace('\n', " ");
+                    let corto: String = primo.chars().take(60).collect();
+                    (v.len(), corto)
+                })
+                .unwrap_or((0, String::new()));
             let quando = e
                 .metadata()
                 .ok()
@@ -1390,7 +1535,7 @@ fn elenca_sessioni() {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            (nome, msgs, quando)
+            (nome, msgs, quando, anteprima)
         })
         .collect();
     if voci.is_empty() {
@@ -1399,8 +1544,8 @@ fn elenca_sessioni() {
     }
     voci.sort_by(|a, b| b.2.cmp(&a.2));
     println!("Sessioni salvate (per riprenderne una: /riprendi <nome>):");
-    for (nome, msgs, quando) in voci.iter().take(20) {
-        println!("  {nome}  ({msgs} messaggi, modificata al tempo {quando})");
+    for (nome, msgs, _quando, anteprima) in voci.iter().take(20) {
+        println!("  {nome}  ({msgs} messaggi)  «{anteprima}»");
     }
 }
 
