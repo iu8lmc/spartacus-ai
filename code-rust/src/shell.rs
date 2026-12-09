@@ -1771,8 +1771,18 @@ fn autorizza_comando(cmd: &str, si: bool) -> bool {
     }
     let sicuro = !ha_concatenazioni(cmd);
     if sicuro {
+        // regole salvate per cartella (dal «a» alla domanda) e regole scritte a mano in config.json
+        let da_config = leggi_config()["comandi_consentiti"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let regola = comandi_permessi()
             .into_iter()
+            .chain(da_config)
             .find(|p| cmd == p || cmd.starts_with(&format!("{p} ")));
         if let Some(p) = regola {
             println!("(consentito dalla regola salvata «{p}»)");
