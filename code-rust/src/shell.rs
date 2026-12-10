@@ -195,6 +195,54 @@ pub fn run(o: Opzioni) {
         let _ = editor.add_history_entry(riga.as_str());
         let _ = editor.save_history(&cronologia);
         match riga.as_str() {
+            s if s.starts_with("/salva ") => {
+                let nome = s["/salva ".len()..].trim();
+                match nome_sicuro(nome) {
+                    None => println!("Nome non valido: usa lettere, cifre, '-' o '_' (max 40)."),
+                    Some(n) if storia.len() <= 1 => {
+                        println!("Nessuna conversazione da salvare (\"{n}\").")
+                    }
+                    Some(n) => {
+                        let p = sessione_nominata(&n);
+                        if let Some(dir) = p.parent() {
+                            let _ = fs::create_dir_all(dir);
+                        }
+                        match fs::write(&p, Value::Array(storia[1..].to_vec()).to_string()) {
+                            Ok(_) => println!(
+                                "Conversazione salvata come \"{n}\" ({} messaggi).",
+                                storia.len() - 1
+                            ),
+                            Err(e) => println!("Salvataggio non riuscito: {e}"),
+                        }
+                    }
+                }
+                continue;
+            }
+            s if s.starts_with("/carica ") => {
+                let nome = s["/carica ".len()..].trim();
+                match nome_sicuro(nome)
+                    .and_then(|n| carica_sessione(&sessione_nominata(&n)).map(|v| (n, v)))
+                {
+                    None => println!(
+                        "Conversazione \"{nome}\" non trovata. /salvati elenca quelle salvate."
+                    ),
+                    Some((n, prec)) => {
+                        storia.truncate(1);
+                        storia.extend(prec);
+                        salva_sessione(&sessione, &storia);
+                        println!("Ripresa \"{n}\" ({} messaggi).", storia.len() - 1);
+                    }
+                }
+                continue;
+            }
+            "/salvati" => {
+                elenca_sessioni_nominate();
+                continue;
+            }
+            "/salva" | "/carica" => {
+                println!("Uso: /salva <nome> per salvare, /carica <nome> per riprendere, /salvati per elencare.");
+                continue;
+            }
             "/esci" => {
                 riepilogo_token();
                 break;
@@ -377,7 +425,7 @@ pub fn run(o: Opzioni) {
             });
             for (c, gia_letto) in turno.chiamate.iter().zip(pre) {
                 let mut esito = gia_letto.unwrap_or_else(|| esegui(c, o.si));
-                println!("  · {}", esito.riga);
+                println!("\x1b[90m  · {}\x1b[0m", esito.riga);
                 // dopo una scrittura riuscita il modello vede subito se i test passano, e può correggere
                 let scritto =
                     esito.riga.starts_with("scritto ") || esito.riga.starts_with("modificato ");
@@ -1422,6 +1470,46 @@ fn file_sessione() -> std::path::PathBuf {
         .join(format!("{coda}.json"))
 }
 
+/// Nome di una sessione salvata a mano: solo lettere, cifre, '-' e '_', al massimo 40 caratteri.
+fn nome_sicuro(nome: &str) -> Option<String> {
+    let ok = !nome.is_empty()
+        && nome.len() <= 40
+        && nome
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| nome.to_string())
+}
+
+fn sessione_nominata(nome: &str) -> std::path::PathBuf {
+    cartella_dati()
+        .join("sessioni_nominate")
+        .join(format!("{nome}.json"))
+}
+
+fn elenca_sessioni_nominate() {
+    let dir = cartella_dati().join("sessioni_nominate");
+    let mut nomi: Vec<String> = fs::read_dir(&dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|s| s.strip_suffix(".json"))
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    nomi.sort();
+    if nomi.is_empty() {
+        println!("Nessuna conversazione salvata. Usa /salva <nome>.");
+        return;
+    }
+    for n in nomi {
+        println!("  {n}");
+    }
+}
+
 fn carica_sessione(p: &Path) -> Option<Vec<Value>> {
     let d = fs::read_to_string(p).ok()?;
     let v: Vec<Value> = serde_json::from_str(&d).ok()?;
@@ -1949,6 +2037,15 @@ fn comando(cmd: &str, si: bool) -> Esito {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn nome_di_sessione_sicuro() {
+        assert_eq!(nome_sicuro("lavoro-1_ok"), Some("lavoro-1_ok".into()));
+        assert_eq!(nome_sicuro("../etc"), None);
+        assert_eq!(nome_sicuro("con spazio"), None);
+        assert_eq!(nome_sicuro(""), None);
+        assert_eq!(nome_sicuro(&"a".repeat(41)), None);
+    }
 
     #[test]
     fn jolly_e_uguaglianza() {
