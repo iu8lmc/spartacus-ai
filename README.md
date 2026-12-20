@@ -1,5 +1,7 @@
 # Spartacus AI
 
+[Reflex: esperimento e risultati](docs/REFLEX.md) | [X-Ray: scarica il file HTML e aprilo offline](reflex-demo.html)
+
 Un motore di inferenza locale per modelli MoE su una scheda da 8 GB, costruito come fork di llama.cpp, con gli
 strumenti che usiamo per misurarlo. Non commerciale.
 

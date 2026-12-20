@@ -15,6 +15,7 @@ import json
 import mimetypes
 import re
 import sys
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,37 @@ INOLTRA = ("/v1/", "/props", "/health")
 TIPI = {".html": "text/html; charset=utf-8", ".md": "text/markdown; charset=utf-8", ".js": "text/javascript",
         ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
         ".ico": "image/x-icon"}
+
+
+class Vettori:
+    """MiniLM locale su CPU. Nessun testo utente viene scritto sul server."""
+    lock = threading.Lock()
+    session = None
+
+    @classmethod
+    def calcola(cls, testi):
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+        with cls.lock:
+            if cls.session is None:
+                root = Path(__file__).resolve().parents[2] / "motore" / "memoria"
+                tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+                tok.enable_truncation(max_length=128)
+                tok.enable_padding(pad_id=tok.token_to_id("<pad>"), pad_token="<pad>")
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 3
+                opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                cls.tok = tok
+                cls.session = ort.InferenceSession(str(root / "model_quantized.onnx"), opts,
+                                                   providers=["CPUExecutionProvider"])
+            enc = cls.tok.encode_batch(testi)
+            ids = np.asarray([x.ids for x in enc], dtype=np.int64)
+            mask = np.asarray([x.attention_mask for x in enc], dtype=np.int64)
+            data = dict(input_ids=ids, attention_mask=mask, token_type_ids=np.zeros_like(ids))
+            out = cls.session.run(None, {k.name:data[k.name] for k in cls.session.get_inputs()})[0]
+            vec = (out * mask[:, :, None]).sum(axis=1)
+            return (vec / np.maximum(np.linalg.norm(vec,axis=1,keepdims=True),1e-9)).round(6).tolist()
 
 
 class Gestore(BaseHTTPRequestHandler):
@@ -62,6 +94,38 @@ class Gestore(BaseHTTPRequestHandler):
         c.request(metodo, self.path, body=corpo, headers={"Content-Type": "application/json"})
         return c, c.getresponse()
 
+    def _conta(self, d):
+        """Stima con il tokenizer del server per chat testuali compatibili con Messages."""
+        messaggi = d.get("messages")
+        if not isinstance(messaggi, list) or not messaggi or d.get("tools") or d.get("functions"):
+            return None
+        richiesta = {"model": self.veloce, "messages": []}
+        for i, m in enumerate(messaggi):
+            if not isinstance(m, dict) or set(m) != {"role", "content"} or not isinstance(m["content"], str):
+                return None
+            if i == 0 and m["role"] == "system":
+                richiesta["system"] = m["content"]
+            elif m["role"] in ("user", "assistant"):
+                richiesta["messages"].append(m)
+            else:
+                return None
+        if not richiesta["messages"]:
+            return None
+        c = http.client.HTTPConnection(*self.motore, timeout=3)
+        try:
+            c.request("POST", "/v1/messages/count_tokens", json.dumps(richiesta, ensure_ascii=False).encode(),
+                      {"Content-Type": "application/json"})
+            r = c.getresponse()
+            if r.status == 200:
+                n = json.loads(r.read())["input_tokens"]
+                if type(n) is int and n > 0:
+                    return n
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            pass
+        finally:
+            c.close()
+        return None
+
     def _scegli(self, corpo):
         """Con due motori: il lungo per una richiesta che non sta nel contesto del veloce, il veloce per le altre."""
         if not self.lungo or not self.path.startswith("/v1/chat/completions"):
@@ -70,7 +134,18 @@ class Gestore(BaseHTTPRequestHandler):
             d = json.loads(corpo)
         except ValueError:
             return corpo, False
-        lunga = len(corpo) / 3.0 > 0.8 * self.contesto_veloce   # circa 3 caratteri per token, con margine
+        if not isinstance(d, dict):
+            return corpo, False
+        limite = d.get("max_completion_tokens", d.get("max_tokens"))
+        uscita = limite if type(limite) is int and limite > 0 else self.contesto_veloce // 5
+        # Evita una seconda chiamata per i turni brevi. Il template Messages
+        # può differire da Chat Completions, quindi lasciamo un margine.
+        n = self._conta(d) if len(corpo) + uscita >= self.contesto_veloce // 2 else None
+        if n is None:
+            dimensione = len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
+            lunga = dimensione / 3 + max(uscita, self.contesto_veloce / 5) > self.contesto_veloce
+        else:
+            lunga = n + uscita + 128 > self.contesto_veloce
         d["model"] = self.lungo if lunga else self.veloce
         return json.dumps(d).encode(), lunga
 
@@ -136,6 +211,23 @@ class Gestore(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._ammessa():
             return
+        if self.path == "/memoria/vettori":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 65536 or self.headers.get_content_type() != "application/json":
+                    raise ValueError()
+                testi = json.loads(self.rfile.read(size))
+                if not isinstance(testi, list) or not 1 <= len(testi) <= 16 or not all(
+                        isinstance(t, str) and 0 < len(t) <= 1600 for t in testi):
+                    raise ValueError()
+            except ValueError:
+                return self._invia(400, b'{"error":"testi non validi"}', "application/json")
+            try:
+                payload = json.dumps(Vettori.calcola(testi)).encode()
+            except Exception as exc:
+                self.log_message("MiniLM: %s", type(exc).__name__)
+                return self._invia(503, b'{"error":"MiniLM non disponibile"}', "application/json")
+            return self._invia(200, payload, "application/json")
         if self.path.startswith("/v1/"):
             return self._inoltra("POST")
         self._invia(404, b"non trovato", "text/plain; charset=utf-8")

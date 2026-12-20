@@ -9,3 +9,5 @@ web/copie/
 code/build/
 code/*.egg-info/
 code/dist/
+
+code/calcolatrice_scientifica/target/

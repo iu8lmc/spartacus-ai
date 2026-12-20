@@ -1,0 +1,90 @@
+[
+  {
+    "q": "Quanto fa 17 * 19? Rispondi solo col numero.",
+    "nuovo": false,
+    "effort": "off",
+    "ms": 804,
+    "totale": 804,
+    "token": 4,
+    "prima": true,
+    "dopo": true,
+    "risposta": "323"
+  },
+  {
+    "q": "Quanto fa 17 * 19? Rispondi solo col numero.",
+    "nuovo": true,
+    "effort": "low",
+    "ms": 611,
+    "totale": 1115,
+    "token": 16,
+    "prima": true,
+    "dopo": true,
+    "risposta": "323"
+  },
+  {
+    "q": "Quale codice ha il deposito Orione?",
+    "nuovo": false,
+    "effort": "off",
+    "ms": 1987,
+    "totale": 1987,
+    "token": 132,
+    "prima": false,
+    "dopo": false,
+    "risposta": "Non ho informazioni sufficienti per rispondere con certezza a questa domanda. Il \"deposito Orione\" potrebbe riferirsi a diverse realtà (un'azienda, un ente, una struttura militare, un magazzino, ecc.) e non dispongo di dati specifici che mi permettano di identificarne il codice in modo affidabile.\n\nPotresti fornire maggiori dettagli sul contesto? Ad esempio:\n- Di quale tipo di codice si tratta (fiscale, di partita IVA, di identificazione, ecc.)?\n- In quale ambito opera il deposito (logistico, militare, commerciale)?\n\nIn questo modo posso cercare di aiutarti in modo più preciso."
+  },
+  {
+    "q": "Quale codice ha il deposito Orione?",
+    "nuovo": true,
+    "effort": "off",
+    "ms": 680,
+    "totale": 1233,
+    "token": 20,
+    "prima": true,
+    "dopo": true,
+    "risposta": "Il codice del deposito Orione è **VELA72** [registro.md §1]."
+  },
+  {
+    "q": "Quale colore preferisco? Rispondi solo col nome del colore.",
+    "nuovo": false,
+    "effort": "off",
+    "ms": 405,
+    "totale": 405,
+    "token": 2,
+    "prima": false,
+    "dopo": false,
+    "risposta": "Blu"
+  },
+  {
+    "q": "Quale colore preferisco? Rispondi solo col nome del colore.",
+    "nuovo": true,
+    "effort": "off",
+    "ms": 430,
+    "totale": 833,
+    "token": 4,
+    "prima": true,
+    "dopo": true,
+    "risposta": "Turchese"
+  },
+  {
+    "q": "Rispondi con la sola parola FINE.",
+    "nuovo": false,
+    "effort": "off",
+    "ms": 215,
+    "totale": 215,
+    "token": 2,
+    "prima": true,
+    "dopo": true,
+    "risposta": "FINE"
+  },
+  {
+    "q": "Rispondi con la sola parola FINE.",
+    "nuovo": true,
+    "effort": "off",
+    "ms": 48,
+    "totale": 445,
+    "token": 2,
+    "prima": true,
+    "dopo": true,
+    "risposta": "FINE"
+  }
+]

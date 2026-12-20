@@ -1,0 +1,164 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -3087,7 +3087,24 @@
+         // budget's usage did not grow while the handles were created, and the pool took 13,204 MiB with 4,760 free:
+         // the expert cache filled all of it, and every prompt past a few dozen words then failed with "no VRAM for
+         // the prompt products' work memory".
+-        const size_t cap = std::min(free_b > reserve ? free_b - reserve : (size_t) 0, limit);
++        // Optional startup-only headroom for graph capture and WDDM budget drift.
++        // Do not increase the runtime shrink threshold along with the initial claim.
++        size_t initial_margin = reserve;
++#ifdef _WIN32
++        const char* extra = std::getenv("STRATA_POLY_START_PAD_MIB");
++        if (extra && !pool_physical_) {
++            char* end = nullptr;
++            const long mib = std::strtol(extra, &end, 10);
++            if (end != extra && *end == 0 && mib > 0 && mib <= 2048) {
++                const size_t pad = size_t(mib) << 20;
++                if (free_b > reserve + pad + stage_slack) {
++                    initial_margin += pad;
++                    std::fprintf(stderr, "strata-poly: startup padding %ld MiB (runtime reserve unchanged)\n", mib);
++                }
++            }
++        }
++#endif
++        const size_t cap = std::min(free_b > initial_margin ? free_b - initial_margin : (size_t) 0, limit);
+ #ifdef _WIN32
+         if (pool_physical_) {
+             uint64_t dxgi_b = 0, dxgi_u = 0;
+@@ -3104,13 +3121,13 @@
+         }
+ #endif
+         size_t by_budget = 0;
+-        const bool handled = vpool_claim_to_budget(reserve, cap, by_budget);
++        const bool handled = vpool_claim_to_budget(initial_margin, cap, by_budget);
+         if (!handled) vpool_claim(cap);
+         const bool under_os_budget = handled && !pool_physical_;
+         pool_claimed_ = vpool_bytes() > 0;   // a card with nothing to spare keeps the maps that create their handles
+         std::fprintf(stderr, "strata-poly: VRAM pool: %zu MiB claimed for the run (the card had %zu MiB free; margin left "
+                              "outside it %d MiB, %s; the most the model can use: %zu MiB)\n",
+-                     vpool_bytes() >> 20, free_b >> 20, reserve_mib_,
++                     vpool_bytes() >> 20, free_b >> 20, int(initial_margin >> 20),
+                      under_os_budget ? "under the OS's budget for this process"
+                                      : (pool_physical_ ? "of the card's physical free VRAM (OS DXGI budget ignored)"
+                                                        : "of the card's free VRAM"),
+@@ -4164,7 +4181,39 @@
+         n_free += s.at.load() == Swap::kFree;
+     }
+     if (written <= 0) return;
+-    const float keep = std::exp2(-(float) written / (float) swap_half());
++    // Opt-in decay for the VRAM residency predictor. Count written tokens,
++    // not eval calls: speculative windows can commit more than one token.
++    static const float log_keep = [] {
++        const char* mode = std::getenv("STRATA_POLY_RECENCY");
++        if (mode && std::string(mode) == "90") return std::log2(0.90f);
++        if (mode && std::string(mode) == "half32") return -1.f / 32.f;
++        return 0.f;
++    }();
++    static const bool adaptive = [] {
++        const char* mode = std::getenv("STRATA_POLY_RECENCY");
++        return mode && std::string(mode) == "adaptive";
++    }();
++    float keep = log_keep < 0.f ? std::exp2(log_keep * (float) written)
++                                      : std::exp2(-(float) written / (float) swap_half());
++    int trade_limit = kSwapTrades;
++    if (adaptive) {
++        // Reuse the engine counters: no GPU synchronization on the decode path.
++        // Increased CPU work favours faster adaptation. Outstanding copies and a
++        // small resident set favour keeping established experts for longer.
++        const auto total = stats_.gpu_experts + stats_.cpu_experts;
++        const float miss = total > 0 ? float(stats_.cpu_experts) / float(total) : 0.1f;
++        const float demand = std::clamp((miss - 0.06f) / 0.10f, 0.f, 1.f);
++        const float room = std::clamp(float(cached_) / std::max(1.f, 0.20f * recent_.size()), 0.25f, 1.f);
++        const float idle = float(n_free) / std::max(1, n_swap_);
++        const float response = demand * room * idle;
++        keep = std::exp2(-float(written) * (1.f / 32.f + response * 0.12f));
++        // Bound optional replacements by estimated bytes, never required refills.
++        const size_t budget = size_t((12.f + 20.f * response) * 1048576.f) * std::min(written, 4);
++        trade_limit = int(std::clamp<size_t>(budget / std::max<size_t>(1, slot_max_), 1, kSwapTrades));
++        static const bool trace = std::getenv("STRATA_RECENCY_TRACE") != nullptr;
++        if (trace) std::fprintf(stderr, "recency miss=%.4f room=%.3f idle=%.3f keep=%.5f limit=%d\n",
++                                miss, room, idle, keep, trade_limit);
++    }
+     for (float& r : recent_) r *= keep;
+     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
+         s.from = -1;
+@@ -4204,7 +4253,7 @@
+     if (card_far_) n_free = std::max(0, std::min(n_free, kFarTrades));
+     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
+     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
+-    n_free = std::min(n_free, kSwapTrades);
++    n_free = std::min(n_free, trade_limit);
+     if (n_free == 0) {
+         if (asked) {
+             { std::lock_guard<std::mutex> l(swap_m_); }
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -361,6 +361,8 @@
+     static std::unique_ptr<Engine> open(const Options& o);
+     void load(const Options& o);
+ 
++    int reflex_tail() const { return opt_.tail_skip; }
++    void reflex_tail(int rank) { opt_.tail_skip = rank; }
+     int n_vocab() const { return n_vocab_; }
+     virtual int unpadded_vocab() const { return next_ ? next_->unpadded_vocab() : n_vocab_; }
+     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -715,6 +715,31 @@
+             repeats.reset();
+             repeats.append(history.data(), history.size());
+         }
++        // A small raw logit gap protects the NEXT evaluation, never a committed token.
++        const char* setting = std::getenv("SPARTACUS_REFLEX_GAP");
++        const double gap = setting ? std::atof(setting) : 0.;
++        const int base_tail = engine.reflex_tail();
++        const bool reflex = gap > 0 && std::isfinite(gap) && base_tail == 3;
++        struct ResetTail {
++            decltype(engine)& model;
++            int rank;
++            ~ResetTail() { model.reflex_tail(rank); }
++        } reset_tail{engine, base_tail};
++        int guarded = 0, calls = 0;
++        const auto protect = [&]() {
++            if (!reflex) return;
++            float first = picked_from[0], second = picked_from[1];
++            if (first < second) std::swap(first, second);
++            for (int j = 2; j < engine.n_vocab(); ++j) {
++                const float v = picked_from[j];
++                if (v > first) { second = first; first = v; }
++                else if (v > second) second = v;
++            }
++            const bool close = first - second < gap;
++            engine.reflex_tail(close ? 4 : base_tail);
++            guarded += close;
++            ++calls;
++        };
+         const auto pick = [&](const float* logits) {
+             picked_from = logits;
+             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
+@@ -736,7 +761,7 @@
+         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
+         // prompt (RTX 5090, UD-Q3_K_M).
+         const bool card_picks =
+-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
++            Sampler::greedy(s) && !follow && !reflex && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+         if (max_new > 0) {
+             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+             float dp[strata::spec::DraftPolicy::kMaxT];
+@@ -747,6 +772,7 @@
+             int64_t prefetched_pos = -1;
+             int32_t t = pick(engine.logits());   // picked, and not shown yet
+             while (show(t)) {
++                protect();
+                 maybe_shrink_host_ram(false);
+                 // t goes into the model now, and with it guesses at what follows when there are any that pay
+                 const Clock::time_point round = Clock::now();
+@@ -852,6 +878,7 @@
+                 }
+             }
+         }
++        if (reflex) std::fprintf(stderr, "reflex guarded=%d calls=%d\n", guarded, calls);
+         flush_decode_window(true);
+         r.decode_ms = ms_since(t0);
+         return r;

@@ -30,7 +30,7 @@
   .chat:hover button.del { visibility: visible; }
   .chat button.del:hover { color: var(--danger); }
   .chat.active, .chat:hover { background: var(--line); }
-  aside footer { padding: 12px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+  aside footer { max-height:72vh; overflow:auto; padding: 12px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
   aside footer label { display: block; margin-top: 8px; }
   select { font: inherit; font-size: 13px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
   main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -88,15 +88,41 @@
     <label><input type="checkbox" id="web"> Internet <span id="webinfo"></span></label>
     <label><input type="checkbox" id="pc"> PC (file e comandi) <span id="pcinfo"></span></label>
     <label>Ragionamento
-      <select id="effort">
+      <select id="effort"><option value="auto">automatico</option>
         <option value="off">spento (più veloce)</option>
         <option value="low">breve</option>
         <option value="high">approfondito</option>
       </select>
     </label>
     <label><input type="checkbox" id="know" checked> Conoscenza locale <span id="knowinfo">(assente)</span></label>
-  </footer>
+  <details style="max-height:30vh;overflow:auto"><summary style="cursor:pointer;margin-top:10px">Memoria e documenti</summary>
+<label>Nota condivisa tra chat su questo browser
+<textarea id="nota" maxlength="1600" rows="3" style="width:95%" placeholder="Scrivi o cancella per dimenticare"></textarea></label>
+<small id="salvata"></small>
+<label><input type="checkbox" id="usaRicordi" checked> Usa ricordi e correzioni</label>
+<div id="ricordi"></div>
+<button type="button" id="aggiungi">Aggiungi ricordo</button>
+<p>Salvati in questo browser anche eliminando la chat. Evita dati sensibili. Puoi modificarli o eliminarli qui.</p>
+<label>Documenti della sessione · max 4 MiB
+<input style="width:100%" type="file" id="fonti" multiple accept=".txt,.md,.csv,.json,.log"></label>
+<button id="svuota" type="button">Rimuovi documenti</button>
+<div id="esito"></div>
+</details>
+<label><input type="checkbox" id="verifica"> Ricontrolla sempre la risposta</label>
+<small>In automatico, seconda lettura per richieste complesse.</small><br><small id="stato" role="status"></small>
+</footer>
 </aside>
+<dialog id="editor" style="border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--text);width:min(440px,90vw)">
+<form id="modifica">
+<strong>Memoria tra conversazioni</strong>
+<label style="display:block">Domanda o argomento
+<textarea style="display:block;width:100%;border-bottom:1px solid var(--line)" rows="3" maxlength="500" required id="argomento"></textarea></label>
+<label>Informazione corretta da ricordare
+<textarea style="display:block;width:100%;border-bottom:1px solid var(--line)" rows="5" maxlength="1000" required id="dato"></textarea></label>
+<p id="avviso">Una domanda già presente verrà aggiornata.</p>
+<button type="button" id="annulla">Annulla</button>
+<button type="submit" id="conserva">Salva ricordo</button>
+</form></dialog>
 <main>
   <div id="top"><button id="menu" aria-label="Elenco chat">☰</button><span id="model">…</span><span id="speed"></span></div>
   <div id="log"><div class="wrap" id="msgs"></div></div>
@@ -107,8 +133,65 @@
     </div>
   </form>
 </main>
+<script src="/assistente.js"></script>
+<script src="/memoria.js"></script>
 <script>
 const $ = id => document.getElementById(id);
+let indice=[], caricamento=0, originale='';
+function editor(q='',a='',vecchio=''){
+  originale=vecchio;
+  $('argomento').value=q.slice(0,500); $('dato').value=a.slice(0,1000);
+  $('avviso').textContent='Una domanda già presente verrà aggiornata. Controlla il testo prima di salvare.';
+  $('editor').showModal();
+}
+function elencoRicordi(){
+  const lista=$('ricordi'); lista.replaceChildren();
+  try{
+    for(const x of Archivio.leggi()){
+      const r=document.createElement('div'), modifica=document.createElement('button'), elimina=document.createElement('button');
+      modifica.textContent=x.domanda; modifica.style='max-width:100%;overflow-wrap:anywhere;margin-top:8px';
+      modifica.onclick=()=>editor(x.domanda,x.risposta,x.domanda);
+      elimina.textContent='Elimina';
+      elimina.onclick=()=>{ if(confirm('Eliminare questo ricordo?')){
+        try{Archivio.elimina(x.domanda); elencoRicordi(); $('stato').textContent='Ricordo eliminato';}
+        catch{$('stato').textContent='Eliminazione non riuscita';}
+      } };
+      r.append(modifica,elimina); lista.append(r);
+    }
+  }catch{lista.textContent='Archivio non disponibile';}
+}
+$('aggiungi').onclick=()=>editor();
+$('annulla').onclick=()=>$('editor').close();
+$('modifica').onsubmit=e=>{
+  e.preventDefault();
+  try{Archivio.salva($('argomento').value,$('dato').value,originale); $('editor').close(); elencoRicordi(); $('stato').textContent='Ricordo salvato';}
+  catch(err){$('avviso').textContent=err.message;}
+};
+elencoRicordi();
+try{$('usaRicordi').checked=localStorage.getItem('usa-ricordi')!=='off';}catch{}
+$('usaRicordi').onchange=()=>{try{localStorage.setItem('usa-ricordi',$('usaRicordi').checked?'on':'off');}catch{}};
+window.addEventListener('storage',elencoRicordi);
+try { $('nota').value=localStorage.getItem('spartacus-nota')||''; } catch {}
+$('nota').oninput=()=>{
+  try {
+    const n=$('nota').value.trim();
+    if(n) localStorage.setItem('spartacus-nota',n); else localStorage.removeItem('spartacus-nota');
+    $('salvata').textContent=n?'Salvata in locale':'Nota cancellata';
+  } catch { $('salvata').textContent='Salvataggio non riuscito'; }
+};
+$('svuota').onclick=()=>{caricamento++;indice=[];$('fonti').value='';$('esito').textContent='Documenti rimossi';};
+$('fonti').onchange=async()=>{
+  const id=++caricamento, files=[...$('fonti').files];
+  indice=[];
+  $('esito').textContent='Indicizzazione…';
+  try {
+    if(files.length>40 || files.reduce((s,f)=>s+f.size,0)>4194304 || files.some(f=>!/[.](txt|md|csv|json|log)$/i.test(f.name))) throw Error();
+    const gruppi=await Promise.all(files.map(async f=>indicizza(f.name,await f.text())));
+    if(id!==caricamento)return;
+    indice=gruppi.flat();
+    $('esito').textContent=files.length+' file · '+indice.length+' brani';
+  } catch { if(id===caricamento)$('esito').textContent='Verifica formato e dimensioni (max 40 file, 4 MiB)'; }
+};
 const store = {
   load() { try { return JSON.parse(localStorage.getItem('ssdram-chats')) || []; } catch { return []; } },
   save() { try { localStorage.setItem('ssdram-chats', JSON.stringify(chats)); } catch {} },
@@ -117,7 +200,7 @@ let chats = store.load();          // [{id, title, messages: [{role, content, th
 let current = null;                // the open chat, or null for a new one not saved yet
 let running = null;                // AbortController while an answer is streaming
 
-try { $('effort').value = localStorage.getItem('ssdram-effort') || 'off'; } catch {}
+try { $('effort').value = localStorage.getItem('ssdram-effort') || 'auto'; } catch {}
 $('effort').onchange = () => { try { localStorage.setItem('ssdram-effort', $('effort').value); } catch {} };
 
 // Facts the user wrote in ui/conoscenza.md. They are sent to the model as the
@@ -267,7 +350,7 @@ async function runTool(name, a, ctx) {
   const refuse = what => ({text: "L'utente non ha dato il permesso per questa azione.", line: what + ': non permesso'});
   try {
     if (name === 'cerca_web' || name === 'leggi_pagina') {
-      if (ctx.chat.pcTouched && !await ask(ctx, 'Il modello vuole usare internet dopo aver letto file di questo PC',
+      if (ctx.chat.pcTouched && !await ask(ctx, 'Il modello vuole usare internet dopo aver consultato dati locali',
                                           name === 'cerca_web' ? 'Ricerca: ' + (a.query || '') : 'Pagina: ' + (a.url || '')))
         return refuse(name === 'cerca_web' ? 'Ricerca «' + (a.query || '') + '»' : 'Lettura ' + (a.url || ''));
     }
@@ -444,6 +527,12 @@ function bubble(message) {
   const body = document.createElement('div');
   body.innerHTML = message.error ? '<p class="error">' + escapeHtml(message.error) + '</p>' : render(message.content || '');
   el.append(body);
+  if(message.esito){const info=document.createElement('small');info.textContent=message.esito;info.style='display:block;color:var(--muted)';el.append(info);}
+  if(message.content&&!message.error&&!running){
+    const correggi=document.createElement('button');correggi.textContent='Correggi e ricorda';
+    correggi.onclick=()=>{const i=current.messages.indexOf(message);editor(current.messages[i-1]?.content||'');};
+    el.append(correggi);
+  }
   return el;
 }
 
@@ -475,7 +564,7 @@ async function send(text) {
   running = new AbortController();
   $('send').textContent = 'Ferma';
   const started = performance.now();
-  let tokens = 0, lastPaint = 0;
+  let tokens = 0, lastPaint = 0, firstAt = 0, usage = null;   // firstAt: when the first piece of the answer arrived
   // Redraws the answer being written, at most every 60 ms, keeping the
   // reasoning box open if the reader opened it and following the text only
   // while the reader is at the bottom.
@@ -493,9 +582,20 @@ async function send(text) {
     if (near) $('log').scrollTop = $('log').scrollHeight;
   };
   try {
-    const effort = $('effort').value;
+    const fonti=cerca(text,indice), nota=$('nota').value.trim();
+    let mem={dati:[],metodo:''};
+    if($('usaRicordi').checked){
+      try{mem=await Archivio.trova(text,running.signal);}
+      catch(e){if(running.signal.aborted)throw e; mem.metodo='non disponibile';}
+    }
+    const {effort,verifica,nome}=strategia(text,$('effort').value,chat.messages.slice(0,-2),fonti.length,mem.dati.length,$('verifica').checked);
+    if(nota||fonti.length||mem.dati.length||(knowledge&&$('know').checked)) chat.pcTouched=true;
+    const stato=nome+' · '+fonti.length+(fonti.length===1?' brano · ':' brani · ')+mem.dati.length+(mem.dati.length===1?' ricordo':' ricordi')+(mem.metodo?' ('+mem.metodo+')':'');
+    $('stato').textContent=stato;
     const tl = tools();
     const history = [...briefing(), ...chat.messages.slice(0, -1).map(m => ({role: m.role, content: m.content}))];
+    const dati=mem.dati.length?'Correzioni personali salvate da me, valide se pertinenti. La richiesta attuale ha precedenza. '+JSON.stringify(mem.dati):'';
+    arricchisci(history,[nota,dati].filter(Boolean).join(' '),fonti);
     const ctx = {answer, chat, signal: running.signal, paint};
     // One request per round: when the model asks for tools, their results go
     // back to it and it writes on. The last round has no tools, so it answers.
@@ -530,6 +630,7 @@ async function send(text) {
       }
       const reader = response.body.getReader(), decoder = new TextDecoder();
       let buffer = '', said = '';
+      firstAt = 0; usage = null;
       const calls = [];                              // tool calls of this round, by index
       for (;;) {
         const {done, value} = await reader.read();
@@ -541,6 +642,8 @@ async function send(text) {
           if (!line.startsWith('data: ') || line.includes('[DONE]')) continue;
           const data = JSON.parse(line.slice(6));
           const delta = data.choices && data.choices[0] && data.choices[0].delta || {};
+          if (data.usage) usage = data.usage;            // the server's exact count, sent with the last piece
+          if (!firstAt && (delta.reasoning_content || delta.content)) firstAt = performance.now();
           if (delta.reasoning_content) { answer.thinking += delta.reasoning_content; tokens++; }
           if (delta.content) { answer.content += delta.content; said += delta.content; tokens++; }
           for (const t of delta.tool_calls || []) {
@@ -552,8 +655,8 @@ async function send(text) {
           // the server's count of this request: a better characters-per-token for the next fit()
           if (data.usage && data.usage.prompt_tokens > 200 && reqSize)
             charsPerToken = Math.max(2, Math.min(5, reqSize / data.usage.prompt_tokens * 0.9));
-          if (data.timings) $('speed').textContent = data.timings.predicted_per_second.toFixed(1) + ' parole/s';
-          else $('speed').textContent = (tokens / ((performance.now() - started) / 1000)).toFixed(1) + ' parole/s';
+          if (firstAt && performance.now() - firstAt > 500)     // live: about, until the server's count arrives
+            $('speed').textContent = '~' + (tokens / ((performance.now() - firstAt) / 1000)).toFixed(1) + ' token/s';
           paint(false);
         }
       }
@@ -577,9 +680,23 @@ async function send(text) {
       }
       if (answer.content && !answer.content.endsWith('\n')) answer.content += '\n\n';
     }
+    if(answer.content.trim()&&!answer.content.includes('<tool_call>')){
+      if(verifica)$('stato').textContent='Ricontrollo in corso…';
+      const controllo=await validaRisposta(text,answer.content,fonti,history,verifica,running.signal);
+      answer.content=controllo.testo;
+      answer.esito=[stato,controllo.esito].filter(Boolean).join(' · ');
+      $('stato').textContent=answer.esito;
+      if(controllo.rivista){usage=null;$('speed').textContent='';}
+    }
     // a tool call the model wrote as plain text is not an answer
     answer.content = answer.content.replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, '').trim();
     paint(true);
+    // the final figures of the last round: the server's count of its tokens over the time from the first piece
+    if (usage && firstAt && usage.completion_tokens > 0) {
+      const secs = Math.max(0.001, (performance.now() - firstAt) / 1000);
+      $('speed').textContent = (usage.completion_tokens / secs).toFixed(1) + ' token/s · primo token ' +
+        ((firstAt - started) / 1000).toFixed(1) + ' s · contesto ' + usage.prompt_tokens + ' di ' + nCtx;
+    }
   } catch (error) {
     if (error.name !== 'AbortError') answer.error = error.message.includes('fetch') ? 'Non riesco a parlare con il modello. Controlla che ssdram sia ancora in esecuzione.' : error.message;
   }

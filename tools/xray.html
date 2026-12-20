@@ -1,0 +1,31 @@
+﻿<!doctype html><meta charset=utf-8><!--refresh--><meta name=viewport content="width=device-width, initial-scale=1"><title>Spartacus · X-Ray</title>
+<style>body{background:#09141d;color:#eef6fa;font:16px system-ui;margin:6vw auto;width:min(90%,990px)}h1{font-size:clamp(34px,6vw,68px);letter-spacing:-.05em;margin:12px 0}b,output{color:#56e6cb}section{padding:20px;background:#102431;border-radius:14px;margin:18px 0}article{display:grid;grid-template-columns:repeat(30,1fr);gap:3px;margin:14px 0}button{border:none;background:#355367;height:15px;border-radius:3px;cursor:pointer}button:hover,button:focus{outline:2px solid white}input{accent-color:#56e6cb;width:45%}small{color:#adc3d0}p{line-height:1.55}</style>
+<b>SPARTACUS AI　 /　 REFLEX LAB</b><h1>X-Ray</h1>
+<p>Ogni cella è una previsione sullo stesso testo di riferimento Q4. Se il margine fra i due token più probabili è sotto soglia, Reflex usa il secondo passaggio Q3 senza esclusioni.</p>
+<section><label>Margine <input id="slider" type=range min=0 max=1 step=.01> <output id="value"></output></label><h2 id="score"></h2><div id="cost"></div></section>
+<small>Grigio · veloce　 <span style="color:#89b5ff">Blu · ricontrollato</span>　 <b>Verde · recupero</b>　 <span style="color:#ff896c">Arancio · perdita</span></small>
+<div id="grid"></div><section id="detail">Seleziona una cella per vedere gli ID dei token.</section>
+<small>Simulazione su sequenze forzate. La soglia modifica il confronto sui dati raccolti. Tempi misurati per passate intere, incluso il caricamento. La concordanza con Q4 non misura la correttezza delle risposte.</small>
+<script>
+const rows=/*DATA*/,limit=/*LIMIT*/,get=id=>document.getElementById(id);
+get('slider').value=limit;
+function render(){
+let m=+get('slider').value,n=0,a=0,b=0,c=0,t=0,u=0;
+get('value').textContent=m.toFixed(2);get('grid').replaceChildren();
+rows.forEach(({data,t:fast,u:full},i)=>{
+t+=fast;u+=full;let block=document.createElement('article');
+get('grid').append('Prompt '+(i+1),block);
+data.forEach(([g,x,y,z],j)=>{
+let use=full>0&&g<m,delta=Number(y===z)-Number(x===z);
+n++;a+=x===z;b+=(use?y:x)===z;c+=use;
+let el=document.createElement('button');
+el.title='Passo '+(j+1)+' · margine '+g.toFixed(4)+' · rapido '+x+' · completo '+(full?y:'—')+' · Q4 '+z;
+el.onclick=el.onfocus=()=>get('detail').textContent=el.title;
+if(use)el.style.background=delta>0?'#56e6cb':delta<0?'#ff896c':'#89b5ff';
+block.append(el)
+})});
+get('score').textContent='Concordanza Q4　'+a+' → '+b+' su '+n;
+get('cost').textContent=c+' passi selezionati · rapido '+t.toFixed(1)+' s · seconda passata +'+u.toFixed(1)+' s';
+}
+get('slider').oninput=render;render()
+</script>
